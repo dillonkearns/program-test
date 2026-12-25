@@ -1,7 +1,7 @@
 module Effect.Test exposing
     ( start, testGroup, Config, connectFrontend, FrontendApp, BackendApp, HttpRequest, HttpResponse(..), RequestedBy(..), PortToJs, PortToJsBytes, FileData, FileUpload(..), MultipleFilesUpload(..), uploadBytesFile, uploadStringFile, Data, FileContents(..)
     , FrontendActions, backendUpdate, fastForward, group, collapsableGroup, andThen, websocketSendString, websocketClose, WebsocketState, EndToEndTest, Action, HttpBody(..), HttpPart(..), DelayInMs, KeyEvent, KeyOptions(..), PointerEvent, PointerOptions(..)
-    , checkState, checkBackend, toTest, toSnapshots
+    , checkState, checkBackend, toTest, toSnapshots, toTimeline, Timeline, TimelineStep, TimelineFrontend
     , fakeNavigationKey, viewer, Msg, Model, viewerWith, ViewerWith, startViewer, addStringFile, addStringFiles, addBytesFile, addBytesFiles, addTexture, addTextureWithOptions, addTextures, addTexturesWithOptions
     , startHeadless, HeadlessMsg, getTestResults
     , Button(..), WheelOptions(..), DeltaMode(..), CurrentTimeline, EventFrontend, EventType, FileLoadError, FileLoadErrorType(..), MouseEvent, OverlayPosition, TestError, Touch, TouchEvent, Latency
@@ -23,7 +23,7 @@ module Effect.Test exposing
 
 ## Check the current state
 
-@docs checkState, checkBackend, toTest, toSnapshots
+@docs checkState, checkBackend, toTest, toSnapshots, toTimeline, Timeline, TimelineStep, TimelineFrontend
 
 
 ## Test viewer
@@ -992,6 +992,131 @@ toSnapshotsHelper path endToEndTestGroup =
                     }
                 )
                 state.snapshots
+
+
+{-| Everything that happened in a test, as plain data. Useful if you want to build your own way of looking at a test.
+
+`name` includes the names of the groups the test is in.
+
+-}
+type alias Timeline frontendModel backendModel =
+    { name : String
+    , steps : List (TimelineStep frontendModel backendModel)
+    }
+
+
+{-| One step of a test, and what every client and the backend looked like right after it.
+
+  - `label` describes what happened, for example `Click "start-game" button`
+  - `by` is the client it happened to, or `Nothing` if it happened on the backend
+  - `groups` are the names of the `collapsableGroup`s the step is in, outermost first
+  - `errors` are the checks that failed in this step
+
+-}
+type alias TimelineStep frontendModel backendModel =
+    { label : String
+    , by : Maybe ClientId
+    , time : Time.Posix
+    , groups : List String
+    , frontends : List (TimelineFrontend frontendModel)
+    , backend : backendModel
+    , errors : List String
+    }
+
+
+{-| A connected client. They're listed in the order they connected.
+-}
+type alias TimelineFrontend frontendModel =
+    { clientId : ClientId
+    , sessionId : SessionId
+    , model : frontendModel
+    , url : Url
+    , windowSize : { width : Int, height : Int }
+    }
+
+
+{-| Run a test (or a group of them) and get every step it went through, with the state of every client and the backend at each step.
+
+    import Effect.Test
+
+    Effect.Test.toTimeline myTest
+        |> List.concatMap .steps
+        |> List.filter (\step -> List.member "Checkout" step.groups)
+
+-}
+toTimeline :
+    EndToEndTest toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+    -> List (Timeline frontendModel backendModel)
+toTimeline test =
+    toTimelineHelper "" test
+
+
+toTimelineHelper :
+    String
+    -> EndToEndTest toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+    -> List (Timeline frontendModel backendModel)
+toTimelineHelper path endToEndTest =
+    case endToEndTest of
+        EndToEndTestGroup name tests ->
+            List.concatMap (toTimelineHelper (path ++ name ++ "/")) tests
+
+        EndToEndTest instructions ->
+            let
+                state : State toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+                state =
+                    instructionsToState instructions
+            in
+            [ { name = path ++ state.testName
+              , steps =
+                    Array.foldl
+                        (\event ( openGroups, steps ) ->
+                            case event.eventType of
+                                CollapsableGroupStart name ->
+                                    ( name :: openGroups, eventToTimelineStep (name :: openGroups) event :: steps )
+
+                                CollapsableGroupEnd _ ->
+                                    ( List.drop 1 openGroups, eventToTimelineStep openGroups event :: steps )
+
+                                _ ->
+                                    ( openGroups, eventToTimelineStep openGroups event :: steps )
+                        )
+                        ( [], [] )
+                        state.history
+                        |> Tuple.second
+                        |> List.reverse
+              }
+            ]
+
+
+eventToTimelineStep :
+    List String
+    -> Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+    -> TimelineStep frontendModel backendModel
+eventToTimelineStep openGroups event =
+    { label = eventLabel event.eventType
+    , by =
+        case eventTypeToTimelineType event.eventType of
+            FrontendTimeline clientId ->
+                Just clientId
+
+            BackendTimeline ->
+                Nothing
+    , time = event.time
+    , groups = List.reverse openGroups
+    , frontends =
+        SeqDict.toList event.frontends
+            |> List.map
+                (\( clientId, frontend ) ->
+                    { clientId = clientId
+                    , sessionId = frontend.sessionId
+                    , model = frontend.model
+                    , url = frontend.url
+                    , windowSize = frontend.windowSize
+                    }
+                )
+    , backend = event.backend
+    , errors = List.map testErrorToString event.testErrors
+    }
 
 
 {-| -}
@@ -7120,6 +7245,267 @@ modelDiffView collapsedFields step previousStep =
             Html.text "Failed to show frontend model"
 
 
+{-| What happened in a step, in words.
+-}
+eventLabel : EventType toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> String
+eventLabel eventType =
+    case eventType of
+        TestEvent _ name ->
+            name
+
+        UpdateFromFrontendEvent { toBackend } ->
+            "UpdateFromFrontend: " ++ Debug.toString toBackend
+
+        UpdateFromBackendEvent { toFrontend } ->
+            "UpdateFromBackend: " ++ Debug.toString toFrontend
+
+        BackendUpdateEvent backendMsg _ ->
+            "BackendUpdate: " ++ Debug.toString backendMsg
+
+        FrontendUpdateEvent _ frontendMsg _ ->
+            "FrontendUpdate: " ++ Debug.toString frontendMsg
+
+        BackendInitEvent _ ->
+            "BackendInit"
+
+        FrontendInitEvent { clientId } ->
+            "FrontendInitEvent: " ++ Effect.Lamdera.clientIdToString clientId
+
+        CheckStateEvent { checkType } ->
+            case checkType of
+                CheckFrontendView _ ->
+                    "Check frontend view"
+
+                CheckFrontendState _ ->
+                    "Check frontend state"
+
+                CheckState ->
+                    "Check global state"
+
+                CheckBackend ->
+                    "Check backend"
+
+        UserInputEvent data ->
+            case data.inputType of
+                UserClicksButton htmlId ->
+                    "Click \"" ++ Effect.Browser.Dom.idToString htmlId ++ "\" button"
+
+                UserInputsText htmlId text2 ->
+                    "Type \"" ++ text2 ++ "\" into \"" ++ Effect.Browser.Dom.idToString htmlId ++ "\" input"
+
+                UserPressesKey htmlId key options ->
+                    "Press "
+                        ++ String.join
+                            " + "
+                            (List.filterMap
+                                (\( text2, bool ) ->
+                                    if bool then
+                                        Just text2
+
+                                    else
+                                        Nothing
+                                )
+                                [ ( "Shift", List.member Key_ShiftHeld options )
+                                , ( "Ctrl", List.member Key_CtrlHeld options )
+                                , ( "Meta", List.member Key_MetaHeld options )
+                                , ( "Alt", List.member Key_AltHeld options )
+                                , ( key, True )
+                                ]
+                            )
+                        ++ " key into \""
+                        ++ Effect.Browser.Dom.idToString htmlId
+                        ++ "\" input"
+
+                UserClicksLink href ->
+                    "Press link leading to " ++ href
+
+                UserResizesWindow { width, height } ->
+                    "Resize window { width = "
+                        ++ String.fromInt width
+                        ++ ", height = "
+                        ++ String.fromInt height
+                        ++ "}"
+
+                UserPointerDownEvent htmlId _ ->
+                    "Pointer down on " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserPointerUpEvent htmlId _ ->
+                    "Pointer up on " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserPointerEnterEvent htmlId _ ->
+                    "Pointer entered " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserPointerLeaveEvent htmlId _ ->
+                    "Pointer left " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserPointerOutEvent htmlId _ ->
+                    "Pointer out on " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserPointerMoveEvent htmlId _ ->
+                    "Pointer moved over " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserPointerOverEvent htmlId _ ->
+                    "Pointer over " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserPointerCancelEvent htmlId _ ->
+                    "Pointer cancelled on " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserTouchCancelEvent htmlId _ ->
+                    "Touch cancelled on " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserTouchStartEvent htmlId _ ->
+                    "Touch started on " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserTouchEndEvent htmlId _ ->
+                    "Touch ended on " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserTouchMoveEvent htmlId _ ->
+                    "Touch moved on " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserMouseDownEvent htmlId _ ->
+                    "Mouse down on " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserMouseUpEvent htmlId _ ->
+                    "Mouse up on " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserMouseEnterEvent htmlId _ ->
+                    "Mouse entered " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserMouseLeaveEvent htmlId _ ->
+                    "Mouse left " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserMouseOutEvent htmlId _ ->
+                    "Mouse out on " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserMouseMoveEvent htmlId _ ->
+                    "Mouse moved over " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserMouseOverEvent htmlId _ ->
+                    "Mouse over " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserFocusEvent htmlId ->
+                    "Focus set on " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserBlurEvent htmlId ->
+                    "Blur (lost focus) on " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserWheelEvent htmlId ->
+                    "Scrolled mouse wheel on " ++ Effect.Browser.Dom.idToString htmlId
+
+                UserCustomEvent htmlId value ->
+                    "Custom event on "
+                        ++ Effect.Browser.Dom.idToString htmlId
+                        ++ " with "
+                        ++ Json.Encode.encode 0 value
+
+        SnapshotEvent data ->
+            "Snapshot view with name " ++ data.name
+
+        ManuallySendToBackend data ->
+            "Manually created ToBackend: " ++ Debug.toString data.toBackend
+
+        ManuallySendPortEvent data ->
+            "Manually triggered \"" ++ data.portName ++ "\" port: " ++ Json.Encode.encode 0 data.value
+
+        ManuallySendPortBytesEvent data ->
+            "Manually triggered \"" ++ data.portName ++ "\" port: <" ++ String.fromInt (Bytes.width data.value) ++ " bytes>"
+
+        EffectFailedEvent _ effect ->
+            case effect of
+                PushUrlFailed ->
+                    "Browser.Navigation.pushUrl error"
+
+                ReplaceUrlFailed ->
+                    "Browser.Navigation.replaceUrl error"
+
+                HttpRequestFailed ->
+                    "Http request error"
+
+                FileSelectFailed ->
+                    "File.Select.file error"
+
+                FilesSelectFailed ->
+                    "File.Select.files error"
+
+        NavigateBack _ ->
+            "Pressed browser navigate back button"
+
+        NavigateForward _ ->
+            "Pressed browser navigate forward button"
+
+        SetLatency _ { toBackendLatency, toFrontendLatency } ->
+            "Changed network latency toBackend:"
+                ++ String.fromFloat toBackendLatency
+                ++ "ms toFrontend:"
+                ++ String.fromFloat toFrontendLatency
+                ++ "ms"
+
+        CollapsableGroupStart name ->
+            "Collapsable group start: " ++ name
+
+        CollapsableGroupEnd name ->
+            "Collapsable group end: " ++ name
+
+        WebsocketSendStringEvent _ (Websocket.Connection _ url) _ ->
+            "Websocket sent data from " ++ url
+
+        WebsocketCloseEvent _ (Websocket.Connection _ url) closeEventCode reason ->
+            "Websocket to "
+                ++ url
+                ++ " was closed. Code: "
+                ++ (case closeEventCode of
+                        Effect.Websocket.NormalClosure ->
+                            "NormalClosure"
+
+                        Effect.Websocket.GoingAway ->
+                            "GoingAway"
+
+                        Effect.Websocket.ProtocolError ->
+                            "ProtocolError"
+
+                        Effect.Websocket.UnsupportedData ->
+                            "UnsupportedData"
+
+                        Effect.Websocket.NoStatusReceived ->
+                            "NoStatusReceived"
+
+                        Effect.Websocket.AbnormalClosure ->
+                            "AbnormalClosure"
+
+                        Effect.Websocket.InvalidFramePayloadData ->
+                            "InvalidFramePayloadData"
+
+                        Effect.Websocket.PolicyViolation ->
+                            "PolicyViolation"
+
+                        Effect.Websocket.MessageTooBig ->
+                            "MessageTooBig"
+
+                        Effect.Websocket.MissingExtension ->
+                            "MissingExtension"
+
+                        Effect.Websocket.InternalError ->
+                            "InternalError"
+
+                        Effect.Websocket.ServiceRestart ->
+                            "ServiceRestart"
+
+                        Effect.Websocket.TryAgainLater ->
+                            "TryAgainLater"
+
+                        Effect.Websocket.BadGateway ->
+                            "BadGateway"
+
+                        Effect.Websocket.TlsHandshake ->
+                            "TlsHandshake"
+
+                        Effect.Websocket.UnknownCode int ->
+                            "UnknownCode " ++ String.fromInt int
+                   )
+                ++ ", reason: "
+                ++ reason
+
+
 {-| -}
 currentStepText :
     Int
@@ -7130,261 +7516,7 @@ currentStepText stepIndex currentStep testView_ =
     let
         fullMsg : String
         fullMsg =
-            case currentStep.eventType of
-                TestEvent _ name ->
-                    name
-
-                UpdateFromFrontendEvent { toBackend } ->
-                    "UpdateFromFrontend: " ++ Debug.toString toBackend
-
-                UpdateFromBackendEvent { toFrontend } ->
-                    "UpdateFromBackend: " ++ Debug.toString toFrontend
-
-                BackendUpdateEvent backendMsg _ ->
-                    "BackendUpdate: " ++ Debug.toString backendMsg
-
-                FrontendUpdateEvent _ frontendMsg _ ->
-                    "FrontendUpdate: " ++ Debug.toString frontendMsg
-
-                BackendInitEvent _ ->
-                    "BackendInit"
-
-                FrontendInitEvent { clientId } ->
-                    "FrontendInitEvent: " ++ Effect.Lamdera.clientIdToString clientId
-
-                CheckStateEvent { checkType } ->
-                    case checkType of
-                        CheckFrontendView _ ->
-                            "Check frontend view"
-
-                        CheckFrontendState _ ->
-                            "Check frontend state"
-
-                        CheckState ->
-                            "Check global state"
-
-                        CheckBackend ->
-                            "Check backend"
-
-                UserInputEvent data ->
-                    case data.inputType of
-                        UserClicksButton htmlId ->
-                            "Click \"" ++ Effect.Browser.Dom.idToString htmlId ++ "\" button"
-
-                        UserInputsText htmlId text2 ->
-                            "Type \"" ++ text2 ++ "\" into \"" ++ Effect.Browser.Dom.idToString htmlId ++ "\" input"
-
-                        UserPressesKey htmlId key options ->
-                            "Press "
-                                ++ String.join
-                                    " + "
-                                    (List.filterMap
-                                        (\( text2, bool ) ->
-                                            if bool then
-                                                Just text2
-
-                                            else
-                                                Nothing
-                                        )
-                                        [ ( "Shift", List.member Key_ShiftHeld options )
-                                        , ( "Ctrl", List.member Key_CtrlHeld options )
-                                        , ( "Meta", List.member Key_MetaHeld options )
-                                        , ( "Alt", List.member Key_AltHeld options )
-                                        , ( key, True )
-                                        ]
-                                    )
-                                ++ " key into \""
-                                ++ Effect.Browser.Dom.idToString htmlId
-                                ++ "\" input"
-
-                        UserClicksLink href ->
-                            "Press link leading to " ++ href
-
-                        UserResizesWindow { width, height } ->
-                            "Resize window { width = "
-                                ++ String.fromInt width
-                                ++ ", height = "
-                                ++ String.fromInt height
-                                ++ "}"
-
-                        UserPointerDownEvent htmlId _ ->
-                            "Pointer down on " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserPointerUpEvent htmlId _ ->
-                            "Pointer up on " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserPointerEnterEvent htmlId _ ->
-                            "Pointer entered " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserPointerLeaveEvent htmlId _ ->
-                            "Pointer left " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserPointerOutEvent htmlId _ ->
-                            "Pointer out on " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserPointerMoveEvent htmlId _ ->
-                            "Pointer moved over " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserPointerOverEvent htmlId _ ->
-                            "Pointer over " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserPointerCancelEvent htmlId _ ->
-                            "Pointer cancelled on " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserTouchCancelEvent htmlId _ ->
-                            "Touch cancelled on " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserTouchStartEvent htmlId _ ->
-                            "Touch started on " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserTouchEndEvent htmlId _ ->
-                            "Touch ended on " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserTouchMoveEvent htmlId _ ->
-                            "Touch moved on " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserMouseDownEvent htmlId _ ->
-                            "Mouse down on " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserMouseUpEvent htmlId _ ->
-                            "Mouse up on " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserMouseEnterEvent htmlId _ ->
-                            "Mouse entered " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserMouseLeaveEvent htmlId _ ->
-                            "Mouse left " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserMouseOutEvent htmlId _ ->
-                            "Mouse out on " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserMouseMoveEvent htmlId _ ->
-                            "Mouse moved over " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserMouseOverEvent htmlId _ ->
-                            "Mouse over " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserFocusEvent htmlId ->
-                            "Focus set on " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserBlurEvent htmlId ->
-                            "Blur (lost focus) on " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserWheelEvent htmlId ->
-                            "Scrolled mouse wheel on " ++ Effect.Browser.Dom.idToString htmlId
-
-                        UserCustomEvent htmlId value ->
-                            "Custom event on "
-                                ++ Effect.Browser.Dom.idToString htmlId
-                                ++ " with "
-                                ++ Json.Encode.encode 0 value
-
-                SnapshotEvent data ->
-                    "Snapshot view with name " ++ data.name
-
-                ManuallySendToBackend data ->
-                    "Manually created ToBackend: " ++ Debug.toString data.toBackend
-
-                ManuallySendPortEvent data ->
-                    "Manually triggered \"" ++ data.portName ++ "\" port: " ++ Json.Encode.encode 0 data.value
-
-                ManuallySendPortBytesEvent data ->
-                    "Manually triggered \"" ++ data.portName ++ "\" port: <" ++ String.fromInt (Bytes.width data.value) ++ " bytes>"
-
-                EffectFailedEvent _ effect ->
-                    case effect of
-                        PushUrlFailed ->
-                            "Browser.Navigation.pushUrl error"
-
-                        ReplaceUrlFailed ->
-                            "Browser.Navigation.replaceUrl error"
-
-                        HttpRequestFailed ->
-                            "Http request error"
-
-                        FileSelectFailed ->
-                            "File.Select.file error"
-
-                        FilesSelectFailed ->
-                            "File.Select.files error"
-
-                NavigateBack _ ->
-                    "Pressed browser navigate back button"
-
-                NavigateForward _ ->
-                    "Pressed browser navigate forward button"
-
-                SetLatency _ { toBackendLatency, toFrontendLatency } ->
-                    "Changed network latency toBackend:"
-                        ++ String.fromFloat toBackendLatency
-                        ++ "ms toFrontend:"
-                        ++ String.fromFloat toFrontendLatency
-                        ++ "ms"
-
-                CollapsableGroupStart name ->
-                    "Collapsable group start: " ++ name
-
-                CollapsableGroupEnd name ->
-                    "Collapsable group end: " ++ name
-
-                WebsocketSendStringEvent _ (Websocket.Connection _ url) _ ->
-                    "Websocket sent data from " ++ url
-
-                WebsocketCloseEvent _ (Websocket.Connection _ url) closeEventCode reason ->
-                    "Websocket to "
-                        ++ url
-                        ++ " was closed. Code: "
-                        ++ (case closeEventCode of
-                                Effect.Websocket.NormalClosure ->
-                                    "NormalClosure"
-
-                                Effect.Websocket.GoingAway ->
-                                    "GoingAway"
-
-                                Effect.Websocket.ProtocolError ->
-                                    "ProtocolError"
-
-                                Effect.Websocket.UnsupportedData ->
-                                    "UnsupportedData"
-
-                                Effect.Websocket.NoStatusReceived ->
-                                    "NoStatusReceived"
-
-                                Effect.Websocket.AbnormalClosure ->
-                                    "AbnormalClosure"
-
-                                Effect.Websocket.InvalidFramePayloadData ->
-                                    "InvalidFramePayloadData"
-
-                                Effect.Websocket.PolicyViolation ->
-                                    "PolicyViolation"
-
-                                Effect.Websocket.MessageTooBig ->
-                                    "MessageTooBig"
-
-                                Effect.Websocket.MissingExtension ->
-                                    "MissingExtension"
-
-                                Effect.Websocket.InternalError ->
-                                    "InternalError"
-
-                                Effect.Websocket.ServiceRestart ->
-                                    "ServiceRestart"
-
-                                Effect.Websocket.TryAgainLater ->
-                                    "TryAgainLater"
-
-                                Effect.Websocket.BadGateway ->
-                                    "BadGateway"
-
-                                Effect.Websocket.TlsHandshake ->
-                                    "TlsHandshake"
-
-                                Effect.Websocket.UnknownCode int ->
-                                    "UnknownCode " ++ String.fromInt int
-                           )
-                        ++ ", reason: "
-                        ++ reason
+            eventLabel currentStep.eventType
     in
     Html.div
         [ Html.Attributes.style "padding" "4px", Html.Attributes.title fullMsg ]
