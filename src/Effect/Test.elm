@@ -70,8 +70,12 @@ import Effect.Http
 import Effect.Internal exposing (Command(..), File, NavigationKey(..), Task(..))
 import Effect.Lamdera exposing (ClientId, SessionId)
 import Effect.Snapshot exposing (Snapshot)
+import Effect.StepText exposing (Part(..))
 import Effect.Subscription exposing (Subscription)
 import Effect.TreeView exposing (CollapsedField(..), PathNode)
+import Effect.ViewerFrame
+import Effect.ViewerIcon as Icon exposing (Icon)
+import Effect.ViewerStyle
 import Effect.WebGL.Texture
 import Effect.Websocket
 import Expect exposing (Expectation)
@@ -2552,7 +2556,7 @@ type UserInputType
     | UserFocusEvent HtmlId
     | UserBlurEvent HtmlId
     | UserWheelEvent HtmlId
-    | UserCustomEvent HtmlId Json.Encode.Value
+    | UserCustomEvent HtmlId String Json.Encode.Value
 
 
 {-| -}
@@ -3275,7 +3279,7 @@ custom :
     -> Json.Encode.Value
     -> Action toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
 custom clientId delay htmlId eventName value =
-    userEvent delay (UserCustomEvent htmlId value) clientId htmlId ( eventName, value )
+    userEvent delay (UserCustomEvent htmlId eventName value) clientId htmlId ( eventName, value )
 
 
 navigateForwardAction : ClientId -> DelayInMs -> Action toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
@@ -5435,6 +5439,10 @@ type Model toBackend frontendMsg frontendModel toFrontend backendMsg backendMode
         , tests : Maybe (Result FileLoadError (List (EndToEndTest toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)))
         , windowSize : ( Int, Int )
         , onlyClient : Maybe OnlyClient
+        , path : String
+        , openAt : Maybe { testName : String, stepIndex : Int }
+        , search : String
+        , settings : LocalStorage
         }
 
 
@@ -5466,10 +5474,16 @@ type alias TestView toBackend frontendMsg frontendModel toFrontend backendMsg ba
     , steps : Array (Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
     , precomputed : TestViewPrecomputed
     , timelineIndex : Int
-    , overlayPosition : OverlayPosition
+    , showSteps : Bool
+    , showTimeline : Bool
     , showModel : Bool
+    , showChanges : Bool
     , showAllClients : Bool
     , showEveryStep : Bool
+    , -- Nothing until you choose, so that each step starts with the one that says the most
+      moment : Maybe Moment
+    , -- Where the iframes started. From there we change their URL without reloading them.
+      framesStartedAt : Int
     , collapsedFields : SeqDict (List PathNode) CollapsedField
     , -- Values are the start index for each collapsable group
       collapsedGroups : SeqSet Int
@@ -5478,12 +5492,14 @@ type alias TestView toBackend frontendMsg frontendModel toFrontend backendMsg ba
     }
 
 
-{-| Data that doesn't change once a test is loaded, except that `foldedRanges` is empty while every step is shown
+{-| Data that doesn't change once a test is loaded, except that `foldedRanges` is empty (and the numbers are different) while every step is shown
 -}
 type alias TestViewPrecomputed =
     { collapsableGroupRanges : List CollapsableRange
     , timelines : Array CurrentTimeline
+    , timelineNames : SeqDict CurrentTimeline String
     , foldedRanges : List CollapsableRange
+    , stepNumbers : Array Int
     }
 
 
@@ -5491,10 +5507,24 @@ type alias CollapsableRange =
     { name : String, startIndex : Int, endIndex : Int }
 
 
-{-| -}
+{-| Nothing covers your app in the viewer anymore, so there's no position to choose. This is only here so that code that mentions it keeps compiling.
+-}
 type OverlayPosition
     = Top
     | Bottom
+
+
+{-| A tap and what it led to are the same step. This is which of the two we're looking at.
+-}
+type Moment
+    = Before
+    | After
+
+
+type Panel
+    = StepsPanel
+    | TimelinePanel
+    | ModelPanel
 
 
 {-| -}
@@ -5506,9 +5536,17 @@ type Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
     | ShortPauseFinished
     | NoOp
     | GotFilesForTests (Result FileLoadError (List (EndToEndTest toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)))
-    | PressedToggleOverlayPosition
-    | PressedShowModel
-    | PressedHideModel
+    | PressedTogglePanel Panel
+    | PressedShowChanges Bool
+    | PressedStopComparing
+    | PressedMoment Moment
+    | PressedStep Int
+    | PressedToggleGroup Int
+    | PressedEscape
+    | PressedShortcut String
+    | TypedSearch String
+    | UpdateUrl Int Int
+    | FrameLoaded ClientId
     | PressedShowAllClients
     | PressedShowOneClient CurrentTimeline
     | PressedShowEveryStep Bool
@@ -5544,6 +5582,10 @@ init _ url navigationKey =
         , tests = Nothing
         , windowSize = ( 1920, 1080 )
         , onlyClient = onlyClientFromUrl url
+        , path = url.path
+        , openAt = openAtFromUrl url
+        , search = ""
+        , settings = defaultSettings
         }
     , Cmd.batch
         [ Process.sleep 0 |> Task.perform (\() -> ShortPauseFinished)
@@ -5586,6 +5628,29 @@ onlyClientToUrl { testIndex, clientId, stepIndex } =
         ++ String.fromInt stepIndex
 
 
+{-| A link to a step in a test, so you can reload the page or show it to somebody else.
+-}
+openAtFromUrl : Url -> Maybe { testName : String, stepIndex : Int }
+openAtFromUrl url =
+    Url.Parser.parse
+        (Url.Parser.query
+            (Url.Parser.Query.map2
+                (\testName stepIndex ->
+                    Maybe.map (\testName2 -> { testName = testName2, stepIndex = Maybe.withDefault 0 stepIndex }) testName
+                )
+                (Url.Parser.Query.string "program-test")
+                (Url.Parser.Query.int "program-test-step")
+            )
+        )
+        { url | path = "" }
+        |> Maybe.andThen identity
+
+
+openAtToUrl : { testName : String, stepIndex : Int } -> String
+openAtToUrl { testName, stepIndex } =
+    "?program-test=" ++ Url.percentEncode testName ++ "&program-test-step=" ++ String.fromInt stepIndex
+
+
 updateTimelineViewData :
     TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
     -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
@@ -5608,20 +5673,13 @@ updateTimelineViewData test =
 viewTest :
     EndToEndTestHelper toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
     -> Int
-    -> Int
-    -> Int
-    -> OverlayPosition
-    -> List { name : String, isCollapsed : Bool }
-    -> Bool
-    -> Bool
-    -> Bool
-    -> Maybe Int
+    -> LocalStorage
     -> Model toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
     ->
         ( Model toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
         , Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
         )
-viewTest test index stepIndex timelineIndex position expandedCollapsableGroups2 showModel showAllClients showEveryStep diffWithIndex (Model model) =
+viewTest test index settings (Model model) =
     let
         state : State toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
         state =
@@ -5633,7 +5691,7 @@ viewTest test index stepIndex timelineIndex position expandedCollapsableGroups2 
 
         foldedRanges : List CollapsableRange
         foldedRanges =
-            if showEveryStep then
+            if settings.showEveryStep then
                 []
 
             else
@@ -5641,7 +5699,7 @@ viewTest test index stepIndex timelineIndex position expandedCollapsableGroups2 
 
         stepIndex2 : Int
         stepIndex2 =
-            clamp 0 (Array.length state.history - 1) stepIndex |> foldedInto foldedRanges
+            clamp 0 (Array.length state.history - 1) settings.stepIndex |> foldedInto foldedRanges
 
         collapsableGroupRanges : List CollapsableRange
         collapsableGroupRanges =
@@ -5683,7 +5741,7 @@ viewTest test index stepIndex timelineIndex position expandedCollapsableGroups2 
                         dict
                 )
                 SeqDict.empty
-                expandedCollapsableGroups2
+                settings.collapsableGroups
                 |> SeqDict.map (\_ list -> List.Nonempty.reverse list)
 
         currentTest : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
@@ -5693,16 +5751,22 @@ viewTest test index stepIndex timelineIndex position expandedCollapsableGroups2 
             , steps = state.history
             , precomputed =
                 { timelines = timelines
+                , timelineNames = timelineNames timelines state.history
                 , collapsableGroupRanges = collapsableGroupRanges
                 , foldedRanges = foldedRanges
+                , stepNumbers = stepNumbers foldedRanges state.history
                 }
-            , timelineIndex = clamp 0 (Array.length timelines - 1) timelineIndex
+            , timelineIndex = clamp 0 (Array.length timelines - 1) settings.timelineIndex
             , stepIndex = stepIndex2
-            , diffWithIndex = diffWithIndex
-            , overlayPosition = position
-            , showModel = showModel
-            , showAllClients = showAllClients
-            , showEveryStep = showEveryStep
+            , diffWithIndex = settings.diffWithIndex
+            , showSteps = settings.showSteps
+            , showTimeline = settings.showTimeline
+            , showModel = settings.showModel
+            , showChanges = settings.showChanges
+            , showAllClients = settings.showAllClients
+            , showEveryStep = settings.showEveryStep
+            , moment = Nothing
+            , framesStartedAt = stepIndex2
             , collapsedGroups =
                 List.foldl
                     (\range ( expanded, set ) ->
@@ -5727,6 +5791,14 @@ viewTest test index stepIndex timelineIndex position expandedCollapsableGroups2 
                     ( expandedCollapsableGroups3, SeqSet.empty )
                     collapsableGroupRanges
                     |> Tuple.second
+                    |> SeqSet.filter
+                        (\startIndex ->
+                            -- Don't hide the step that we're opening the test at
+                            List.any
+                                (\range -> range.startIndex == startIndex && startIndex < stepIndex2 && stepIndex2 <= range.endIndex)
+                                collapsableGroupRanges
+                                |> not
+                        )
             , collapsedFields = SeqDict.empty
             , buttonCursor = Nothing
             , timelineViewData = []
@@ -5750,6 +5822,8 @@ viewTest test index stepIndex timelineIndex position expandedCollapsableGroups2 
                         0
                 )
             |> Task.attempt (\_ -> NoOp)
+        , scrollToStep currentTest
+        , updateUrl currentTest
         , case Array.get stepIndex2 state.history of
             Just step ->
                 getButtonPosition step
@@ -5769,8 +5843,59 @@ update :
         ( Model toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
         , Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
         )
-update config msg (Model model) =
-    (case msg of
+update config msg model =
+    let
+        ( model2, cmd ) =
+            updateHelper config msg model |> checkCachedElmValue
+    in
+    ( model2, Cmd.batch [ cmd, moveFrames model model2 ] )
+
+
+{-| Get the iframes to show the step that we're at now.
+-}
+moveFrames :
+    Model toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+    -> Model toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+    -> Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+moveFrames (Model before) (Model after) =
+    case ( after.onlyClient, after.currentTest ) of
+        ( Nothing, Just currentTest ) ->
+            let
+                stepIndex : Int
+                stepIndex =
+                    shownStepIndex currentTest
+            in
+            if Maybe.map shownStepIndex before.currentTest == Just stepIndex then
+                Cmd.none
+
+            else
+                List.map (moveFrame stepIndex) (clientsInTest currentTest) |> Cmd.batch
+
+        _ ->
+            Cmd.none
+
+
+moveFrame : Int -> ClientId -> Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+moveFrame stepIndex clientId =
+    Effect.ViewerFrame.setFragment { iframeId = frameId clientId, fragment = String.fromInt stepIndex }
+        |> Task.perform (\() -> NoOp)
+
+
+frameId : ClientId -> String
+frameId clientId =
+    "e2e-frame-" ++ Effect.Lamdera.clientIdToString clientId
+
+
+updateHelper :
+    ViewerWith (List (EndToEndTest toBackend frontendMsg frontendModel toFrontend backendMsg backendModel))
+    -> Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+    -> Model toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+    ->
+        ( Model toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+        , Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+        )
+updateHelper config msg (Model model) =
+    case msg of
         UrlClicked urlRequest ->
             case urlRequest of
                 Browser.Internal _ ->
@@ -5807,25 +5932,41 @@ update config msg (Model model) =
                     case getAt index (flattenEndToEndTestGroup tests) of
                         Just test ->
                             let
-                                ( model2, cmds ) =
-                                    viewTest test index 0 0 Bottom [] False True False Nothing (Model model)
-                            in
-                            ( model2
-                            , Cmd.batch
-                                [ writeLocalStorage
-                                    { testName = getTestName test
-                                    , stepIndex = 0
-                                    , timelineIndex = 0
-                                    , position = Bottom
-                                    , collapsableGroups = []
-                                    , showModel = False
-                                    , showAllClients = True
-                                    , showEveryStep = False
-                                    , diffWithIndex = Nothing
+                                settings : LocalStorage
+                                settings =
+                                    model.settings
+
+                                steps : Array (Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+                                steps =
+                                    instructionsToState test |> .history
+
+                                stepIndex : Int
+                                stepIndex =
+                                    firstInterestingStep steps
+
+                                settings2 : LocalStorage
+                                settings2 =
+                                    { settings
+                                        | testName = getTestName test
+                                        , stepIndex = stepIndex
+                                        , timelineIndex =
+                                            case Array.get stepIndex steps of
+                                                Just step ->
+                                                    arrayFindIndex
+                                                        (eventTypeToTimelineType step.eventType)
+                                                        (getTimelines2 steps)
+                                                        |> Maybe.withDefault 0
+
+                                                Nothing ->
+                                                    0
+                                        , collapsableGroups = []
+                                        , diffWithIndex = Nothing
                                     }
-                                , cmds
-                                ]
-                            )
+
+                                ( model2, cmds ) =
+                                    viewTest test index settings2 (Model model)
+                            in
+                            ( model2, Cmd.batch [ writeLocalStorage settings2, cmds ] )
 
                         Nothing ->
                             ( Model model, Cmd.none )
@@ -5839,18 +5980,35 @@ update config msg (Model model) =
         PressedBackToOverview ->
             let
                 model2 =
-                    { model | currentTest = Nothing }
+                    { model
+                        | currentTest = Nothing
+                        , openAt = Nothing
+                        , settings =
+                            case model.currentTest of
+                                Just currentTest ->
+                                    testToSettings currentTest
+
+                                Nothing ->
+                                    model.settings
+                    }
+
+                leaveTest : Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+                leaveTest =
+                    Cmd.batch
+                        [ Lamdera.Debug.debugD currentTestLocalStorage
+                        , Browser.Navigation.replaceUrl model.navigationKey model.path
+                        ]
             in
             case model2.tests of
                 Just (Ok tests) ->
                     runTests tests (Model model2)
                         |> Tuple.mapSecond
                             (\cmd ->
-                                Cmd.batch [ Lamdera.Debug.debugD currentTestLocalStorage, cmd ]
+                                Cmd.batch [ leaveTest, cmd ]
                             )
 
                 _ ->
-                    ( Model model2, Lamdera.Debug.debugD currentTestLocalStorage )
+                    ( Model model2, leaveTest )
 
         ShortPauseFinished ->
             ( Model model, Task.attempt GotFilesForTests config.cmds )
@@ -5862,7 +6020,11 @@ update config msg (Model model) =
                         Just { testIndex, stepIndex } ->
                             case getAt testIndex (flattenEndToEndTestGroup tests) of
                                 Just test ->
-                                    viewTest test testIndex stepIndex 0 Bottom [] False False True Nothing (Model { model | tests = Just (Ok tests) })
+                                    viewTest
+                                        test
+                                        testIndex
+                                        { defaultSettings | stepIndex = stepIndex, showAllClients = False, showEveryStep = True }
+                                        (Model { model | tests = Just (Ok tests) })
 
                                 Nothing ->
                                     ( Model { model | tests = Just (Ok tests) }, Cmd.none )
@@ -5875,43 +6037,45 @@ update config msg (Model model) =
                                         , Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
                                         )
                                 maybeModelAndCmd =
-                                    case
-                                        Lamdera.Debug.debugR currentTestLocalStorage { data = "" }
-                                            |> Maybe.withDefault { data = "" }
-                                            |> .data
-                                            |> Json.Decode.decodeString localStorageDecoder
-                                    of
-                                        Ok localStorage ->
-                                            List.indexedMap
-                                                (\testIndex test ->
-                                                    if localStorage.testName == getTestName test then
-                                                        viewTest
-                                                            test
-                                                            testIndex
-                                                            localStorage.stepIndex
-                                                            localStorage.timelineIndex
-                                                            localStorage.position
-                                                            localStorage.collapsableGroups
-                                                            localStorage.showModel
-                                                            localStorage.showAllClients
-                                                            localStorage.showEveryStep
-                                                            localStorage.diffWithIndex
-                                                            (Model model)
-                                                            |> Just
+                                    List.indexedMap
+                                        (\testIndex test ->
+                                            if Maybe.map .testName settings == Just (getTestName test) then
+                                                Maybe.map (\settings2 -> viewTest test testIndex settings2 (Model model)) settings
 
-                                                    else
-                                                        Nothing
-                                                )
-                                                (flattenEndToEndTestGroup tests)
-                                                |> List.filterMap identity
-                                                |> List.head
+                                            else
+                                                Nothing
+                                        )
+                                        (flattenEndToEndTestGroup tests)
+                                        |> List.filterMap identity
+                                        |> List.head
 
-                                        Err _ ->
-                                            Nothing
+                                stored : Maybe LocalStorage
+                                stored =
+                                    Lamdera.Debug.debugR currentTestLocalStorage { data = "" }
+                                        |> Maybe.withDefault { data = "" }
+                                        |> .data
+                                        |> Json.Decode.decodeString localStorageDecoder
+                                        |> Result.toMaybe
+
+                                settings : Maybe LocalStorage
+                                settings =
+                                    case ( model.openAt, stored ) of
+                                        ( Just { testName, stepIndex }, Just stored2 ) ->
+                                            if stored2.testName == testName then
+                                                Just { stored2 | stepIndex = stepIndex }
+
+                                            else
+                                                Just { defaultSettings | testName = testName, stepIndex = stepIndex }
+
+                                        ( Just { testName, stepIndex }, Nothing ) ->
+                                            Just { defaultSettings | testName = testName, stepIndex = stepIndex }
+
+                                        ( Nothing, _ ) ->
+                                            stored
                             in
                             case maybeModelAndCmd of
                                 Just ( Model model2, cmd ) ->
-                                    ( Model { model2 | tests = Just (Ok tests) }, cmd )
+                                    ( Model { model2 | tests = Just (Ok tests), openAt = Nothing }, cmd )
 
                                 Nothing ->
                                     runTests tests (Model model)
@@ -5919,56 +6083,130 @@ update config msg (Model model) =
                 Err error ->
                     ( Model { model | tests = Just (Err error) }, Cmd.none )
 
-        PressedToggleOverlayPosition ->
+        PressedTogglePanel panel ->
             updateCurrentTest
                 (\currentTest ->
                     let
                         currentTest2 =
-                            { currentTest
-                                | overlayPosition =
-                                    case currentTest.overlayPosition of
-                                        Top ->
-                                            Bottom
+                            case panel of
+                                StepsPanel ->
+                                    { currentTest | showSteps = not currentTest.showSteps }
 
-                                        Bottom ->
-                                            Top
-                            }
+                                TimelinePanel ->
+                                    { currentTest | showTimeline = not currentTest.showTimeline }
+
+                                ModelPanel ->
+                                    { currentTest | showModel = not currentTest.showModel }
+                    in
+                    ( currentTest2, Cmd.batch [ testToLocalStorage currentTest2, scrollToStep currentTest2 ] )
+                )
+                (Model model)
+
+        PressedShowChanges showChanges ->
+            updateCurrentTest
+                (\currentTest ->
+                    let
+                        currentTest2 =
+                            { currentTest | showChanges = showChanges }
                     in
                     ( currentTest2, testToLocalStorage currentTest2 )
                 )
                 (Model model)
 
-        PressedShowModel ->
+        PressedStopComparing ->
             updateCurrentTest
                 (\currentTest ->
                     let
                         currentTest2 =
-                            { currentTest | showModel = True }
+                            { currentTest | diffWithIndex = Nothing }
                     in
                     ( currentTest2, testToLocalStorage currentTest2 )
                 )
                 (Model model)
 
-        PressedHideModel ->
+        PressedMoment moment ->
+            updateCurrentTest (\currentTest -> ( { currentTest | moment = Just moment }, Cmd.none )) (Model model)
+
+        PressedStep stepIndex ->
+            updateCurrentTest (stepTo True stepIndex) (Model model)
+
+        PressedToggleGroup startIndex ->
             updateCurrentTest
                 (\currentTest ->
                     let
                         currentTest2 =
-                            { currentTest | showModel = False }
+                            toggleGroup startIndex currentTest
                     in
-                    ( currentTest2
-                    , Cmd.batch
-                        [ case Array.get (visibleStepIndex currentTest2) currentTest2.steps of
-                            Just step ->
-                                getButtonPosition step
-
-                            Nothing ->
-                                Cmd.none
-                        , testToLocalStorage currentTest2
-                        ]
-                    )
+                    ( currentTest2, testToLocalStorage currentTest2 )
                 )
                 (Model model)
+
+        PressedEscape ->
+            case model.currentTest of
+                Just _ ->
+                    ( Model model, Task.perform (\() -> PressedBackToOverview) (Task.succeed ()) )
+
+                Nothing ->
+                    ( Model { model | search = "" }, Cmd.none )
+
+        FrameLoaded clientId ->
+            ( Model model
+            , case model.currentTest of
+                Just currentTest ->
+                    moveFrame (shownStepIndex currentTest) clientId
+
+                Nothing ->
+                    Cmd.none
+            )
+
+        PressedShortcut key ->
+            case model.currentTest of
+                Just currentTest ->
+                    case key of
+                        "s" ->
+                            updateHelper config (PressedTogglePanel StepsPanel) (Model model)
+
+                        "t" ->
+                            updateHelper config (PressedTogglePanel TimelinePanel) (Model model)
+
+                        "m" ->
+                            updateHelper config (PressedTogglePanel ModelPanel) (Model model)
+
+                        "e" ->
+                            updateHelper config (PressedShowEveryStep (not currentTest.showEveryStep)) (Model model)
+
+                        "b" ->
+                            case Array.get (visibleStepIndex currentTest) currentTest.steps |> Maybe.map (\step -> shownMoment step currentTest) of
+                                Just After ->
+                                    updateHelper config (PressedMoment Before) (Model model)
+
+                                _ ->
+                                    updateHelper config (PressedMoment After) (Model model)
+
+                        _ ->
+                            ( Model model, Cmd.none )
+
+                Nothing ->
+                    ( Model model, Cmd.none )
+
+        TypedSearch search ->
+            ( Model { model | search = search }, Cmd.none )
+
+        UpdateUrl testIndex stepIndex ->
+            ( Model model
+            , case ( model.onlyClient, model.currentTest ) of
+                ( Nothing, Just currentTest ) ->
+                    if currentTest.index == testIndex && currentTest.stepIndex == stepIndex then
+                        Browser.Navigation.replaceUrl
+                            model.navigationKey
+                            (model.path ++ openAtToUrl { testName = currentTest.testName, stepIndex = stepIndex })
+
+                    else
+                        Cmd.none
+
+                _ ->
+                    Cmd.none
+            )
 
         PressedShowAllClients ->
             updateCurrentTest
@@ -6000,7 +6238,11 @@ update config msg (Model model) =
                     { currentTest
                         | showEveryStep = showEveryStep
                         , diffWithIndex = Nothing
-                        , precomputed = { precomputed | foldedRanges = foldedRanges }
+                        , precomputed =
+                            { precomputed
+                                | foldedRanges = foldedRanges
+                                , stepNumbers = stepNumbers foldedRanges currentTest.steps
+                            }
                     }
                         |> updateTimelineViewData
                         |> stepTo True (foldedInto foldedRanges currentTest.stepIndex)
@@ -6019,17 +6261,7 @@ update config msg (Model model) =
                                         |> Maybe.withDefault currentTest.timelineIndex
                             }
                     in
-                    ( currentTest2
-                    , Cmd.batch
-                        [ case Array.get (visibleStepIndex currentTest2) currentTest2.steps of
-                            Just step ->
-                                getButtonPosition step
-
-                            Nothing ->
-                                Cmd.none
-                        , testToLocalStorage currentTest2
-                        ]
-                    )
+                    ( currentTest2, testToLocalStorage currentTest2 )
                 )
                 (Model model)
 
@@ -6064,18 +6296,7 @@ update config msg (Model model) =
                 (\currentTest ->
                     case arrowKey of
                         ArrowRight ->
-                            case
-                                if isShowingAllClients currentTest || not currentTest.showEveryStep then
-                                    neighbouringStep 1 (visibleStepIndex currentTest + 1) currentTest
-
-                                else
-                                    nextTimelineStep
-                                        currentTest.showModel
-                                        (visibleStepIndex currentTest)
-                                        (currentTimeline currentTest.timelineIndex currentTest.precomputed.timelines)
-                                        currentTest
-                                        |> Maybe.map Tuple.first
-                            of
+                            case nextStep 1 currentTest of
                                 Just nextIndex ->
                                     stepTo True nextIndex currentTest
 
@@ -6083,21 +6304,7 @@ update config msg (Model model) =
                                     ( currentTest, Cmd.none )
 
                         ArrowLeft ->
-                            case
-                                if isShowingAllClients currentTest || not currentTest.showEveryStep then
-                                    neighbouringStep -1 (visibleStepIndex currentTest - 1) currentTest
-
-                                else
-                                    previousTimelineStep
-                                        True
-                                        currentTest.showModel
-                                        (visibleStepIndex currentTest)
-                                        (currentTimeline currentTest.timelineIndex currentTest.precomputed.timelines)
-                                        currentTest.steps
-                                        currentTest.collapsedGroups
-                                        currentTest.precomputed
-                                        |> Maybe.map Tuple.first
-                            of
+                            case nextStep -1 currentTest of
                                 Just previousIndex ->
                                     stepTo True previousIndex currentTest
 
@@ -6130,12 +6337,15 @@ update config msg (Model model) =
             ( Model { model | windowSize = ( width, height ) }
             , case model.currentTest of
                 Just currentTest ->
-                    case Array.get (visibleStepIndex currentTest) currentTest.steps of
+                    [ scrollToStep currentTest
+                    , case Array.get (visibleStepIndex currentTest) currentTest.steps of
                         Just step ->
                             getButtonPosition step
 
                         Nothing ->
                             Cmd.none
+                    ]
+                        |> Cmd.batch
 
                 Nothing ->
                     Cmd.none
@@ -6191,16 +6401,9 @@ update config msg (Model model) =
                                     let
                                         test2 : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
                                         test2 =
-                                            { test
-                                                | collapsedGroups =
-                                                    if SeqSet.member head.startIndex test.collapsedGroups then
-                                                        SeqSet.remove head.startIndex test.collapsedGroups
-
-                                                    else
-                                                        SeqSet.insert head.startIndex test.collapsedGroups
-                                            }
+                                            toggleGroup head.startIndex test
                                     in
-                                    ( updateTimelineViewData test2, testToLocalStorage test2 )
+                                    ( test2, testToLocalStorage test2 )
 
                                 [] ->
                                     stepTo False stepIndex { test | diffWithIndex = Nothing }
@@ -6278,8 +6481,6 @@ update config msg (Model model) =
                     )
                 )
                 (Model model)
-    )
-        |> checkCachedElmValue
 
 
 flattenEndToEndTestGroup :
@@ -6368,12 +6569,30 @@ type alias LocalStorage =
     { testName : String
     , stepIndex : Int
     , timelineIndex : Int
-    , position : OverlayPosition
     , collapsableGroups : List { name : String, isCollapsed : Bool }
+    , showSteps : Bool
+    , showTimeline : Bool
     , showModel : Bool
+    , showChanges : Bool
     , showAllClients : Bool
     , showEveryStep : Bool
     , diffWithIndex : Maybe Int
+    }
+
+
+defaultSettings : LocalStorage
+defaultSettings =
+    { testName = ""
+    , stepIndex = 0
+    , timelineIndex = 0
+    , collapsableGroups = []
+    , showSteps = True
+    , showTimeline = True
+    , showModel = False
+    , showChanges = True
+    , showAllClients = True
+    , showEveryStep = False
+    , diffWithIndex = Nothing
     }
 
 
@@ -6383,16 +6602,6 @@ encodeLocalStorage localStorage =
         [ ( "testName", Json.Encode.string localStorage.testName )
         , ( "stepIndex", Json.Encode.int localStorage.stepIndex )
         , ( "timelineIndex", Json.Encode.int localStorage.timelineIndex )
-        , ( "position"
-          , Json.Encode.string
-                (case localStorage.position of
-                    Top ->
-                        "top"
-
-                    Bottom ->
-                        "bottom"
-                )
-          )
         , ( "collapsableGroups"
           , Json.Encode.list
                 (\a ->
@@ -6403,7 +6612,10 @@ encodeLocalStorage localStorage =
                 )
                 localStorage.collapsableGroups
           )
+        , ( "showSteps", Json.Encode.bool localStorage.showSteps )
+        , ( "showTimeline", Json.Encode.bool localStorage.showTimeline )
         , ( "showModel", Json.Encode.bool localStorage.showModel )
+        , ( "showChanges", Json.Encode.bool localStorage.showChanges )
         , ( "showAllClients", Json.Encode.bool localStorage.showAllClients )
         , ( "showEveryStep", Json.Encode.bool localStorage.showEveryStep )
         , ( "diffWithIndex"
@@ -6419,47 +6631,42 @@ encodeLocalStorage localStorage =
 
 localStorageDecoder : Json.Decode.Decoder LocalStorage
 localStorageDecoder =
-    Json.Decode.map8
-        (\testName stepIndex timelineIndex position collapsableGroups showModel ( showAllClients, showEveryStep ) diffWithIndex ->
-            { testName = testName
-            , stepIndex = stepIndex
-            , timelineIndex = timelineIndex
-            , position = position
-            , collapsableGroups = collapsableGroups
-            , showModel = showModel
-            , showAllClients = showAllClients
-            , showEveryStep = showEveryStep
-            , diffWithIndex = diffWithIndex
+    let
+        -- Someone who updates this package still has what the older version stored
+        boolOr : Bool -> String -> Json.Decode.Decoder Bool
+        boolOr default name =
+            Json.Decode.oneOf [ Json.Decode.field name Json.Decode.bool, Json.Decode.succeed default ]
+    in
+    Json.Decode.map5
+        (\settings ( showSteps, showTimeline ) ( showModel, showChanges ) ( showAllClients, showEveryStep ) diffWithIndex ->
+            { settings
+                | showSteps = showSteps
+                , showTimeline = showTimeline
+                , showModel = showModel
+                , showChanges = showChanges
+                , showAllClients = showAllClients
+                , showEveryStep = showEveryStep
+                , diffWithIndex = diffWithIndex
             }
         )
-        (Json.Decode.field "testName" Json.Decode.string)
-        (Json.Decode.field "stepIndex" Json.Decode.int)
-        (Json.Decode.field "timelineIndex" Json.Decode.int)
-        (Json.Decode.field "position" overlayPositionDecoder)
-        (Json.Decode.field "collapsableGroups" (Json.Decode.list collapsableGroupDecoder))
-        (Json.Decode.field "showModel" Json.Decode.bool)
-        (Json.Decode.map2 Tuple.pair
-            (Json.Decode.oneOf [ Json.Decode.field "showAllClients" Json.Decode.bool, Json.Decode.succeed True ])
-            (Json.Decode.oneOf [ Json.Decode.field "showEveryStep" Json.Decode.bool, Json.Decode.succeed False ])
+        (Json.Decode.map4
+            (\testName stepIndex timelineIndex collapsableGroups ->
+                { defaultSettings
+                    | testName = testName
+                    , stepIndex = stepIndex
+                    , timelineIndex = timelineIndex
+                    , collapsableGroups = collapsableGroups
+                }
+            )
+            (Json.Decode.field "testName" Json.Decode.string)
+            (Json.Decode.field "stepIndex" Json.Decode.int)
+            (Json.Decode.field "timelineIndex" Json.Decode.int)
+            (Json.Decode.field "collapsableGroups" (Json.Decode.list collapsableGroupDecoder))
         )
+        (Json.Decode.map2 Tuple.pair (boolOr True "showSteps") (boolOr True "showTimeline"))
+        (Json.Decode.map2 Tuple.pair (boolOr False "showModel") (boolOr True "showChanges"))
+        (Json.Decode.map2 Tuple.pair (boolOr True "showAllClients") (boolOr False "showEveryStep"))
         (Json.Decode.field "diffWithIndex" (Json.Decode.nullable Json.Decode.int))
-
-
-overlayPositionDecoder : Json.Decode.Decoder OverlayPosition
-overlayPositionDecoder =
-    Json.Decode.andThen
-        (\text2 ->
-            case text2 of
-                "top" ->
-                    Json.Decode.succeed Top
-
-                "bottom" ->
-                    Json.Decode.succeed Bottom
-
-                _ ->
-                    Json.Decode.fail ("Unknown position: " ++ text2)
-        )
-        Json.Decode.string
 
 
 collapsableGroupDecoder : Json.Decode.Decoder { name : String, isCollapsed : Bool }
@@ -6471,24 +6678,30 @@ collapsableGroupDecoder =
 
 testToLocalStorage : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
 testToLocalStorage testView2 =
-    writeLocalStorage
-        { testName = testView2.testName
-        , stepIndex = testView2.stepIndex
-        , timelineIndex = testView2.timelineIndex
-        , position = testView2.overlayPosition
-        , collapsableGroups =
-            List.map
-                (\collapsableRange ->
-                    { name = collapsableRange.name
-                    , isCollapsed = SeqSet.member collapsableRange.startIndex testView2.collapsedGroups
-                    }
-                )
-                testView2.precomputed.collapsableGroupRanges
-        , showModel = testView2.showModel
-        , showAllClients = testView2.showAllClients
-        , showEveryStep = testView2.showEveryStep
-        , diffWithIndex = testView2.diffWithIndex
-        }
+    writeLocalStorage (testToSettings testView2)
+
+
+testToSettings : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> LocalStorage
+testToSettings testView2 =
+    { testName = testView2.testName
+    , stepIndex = testView2.stepIndex
+    , timelineIndex = testView2.timelineIndex
+    , collapsableGroups =
+        List.map
+            (\collapsableRange ->
+                { name = collapsableRange.name
+                , isCollapsed = SeqSet.member collapsableRange.startIndex testView2.collapsedGroups
+                }
+            )
+            testView2.precomputed.collapsableGroupRanges
+    , showSteps = testView2.showSteps
+    , showTimeline = testView2.showTimeline
+    , showModel = testView2.showModel
+    , showChanges = testView2.showChanges
+    , showAllClients = testView2.showAllClients
+    , showEveryStep = testView2.showEveryStep
+    , diffWithIndex = testView2.diffWithIndex
+    }
 
 
 writeLocalStorage : LocalStorage -> Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
@@ -6523,19 +6736,21 @@ stepTo fromArrowKey stepIndex currentTest =
                     eventTypeToTimelineType step.eventType
 
                 timelineIndex =
-                    if fromArrowKey && not currentTest.showEveryStep && not (isShowingAllClients currentTest) then
-                        -- Arrow keys go through what everyone did, while you keep looking at the same client
+                    if fromArrowKey && not currentTest.showEveryStep && (currentTest.showModel || not (isShowingAllClients currentTest)) then
+                        -- Go through what everyone did, while you keep looking at the same client or model
                         currentTest.timelineIndex
 
                     else
                         arrayFindIndex newTimeline currentTest.precomputed.timelines |> Maybe.withDefault currentTest.timelineIndex
 
                 currentTest2 =
-                    { currentTest | stepIndex = stepIndex, timelineIndex = timelineIndex }
+                    { currentTest | stepIndex = stepIndex, timelineIndex = timelineIndex, moment = Nothing }
             in
             ( currentTest2
             , Cmd.batch
                 [ testToLocalStorage currentTest2
+                , scrollToStep currentTest2
+                , updateUrl currentTest2
                 , if fromArrowKey then
                     Task.andThen
                         (\container ->
@@ -6563,12 +6778,94 @@ stepTo fromArrowKey stepIndex currentTest =
 
                   else
                     Cmd.none
-                , getButtonPosition step
                 ]
             )
 
         Nothing ->
             ( currentTest, Cmd.none )
+
+
+{-| Wait a moment before changing the URL. Browsers don't allow it many times per second, which is what happens when you hold down an arrow key.
+-}
+updateUrl : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+updateUrl currentTest =
+    Process.sleep 300 |> Task.perform (\() -> UpdateUrl currentTest.index currentTest.stepIndex)
+
+
+{-| Make sure you can see the current step in the list.
+-}
+scrollToStep : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+scrollToStep currentTest =
+    -- The list might not have this step in it until it's drawn again
+    Process.sleep 0
+        |> Task.andThen
+            (\() ->
+                Task.map3
+                    (\step list viewport ->
+                        { top = step.element.y - list.element.y + viewport.viewport.y
+                        , height = step.element.height
+                        , viewport = viewport.viewport
+                        }
+                    )
+                    (Browser.Dom.getElement (stepRowId (selectedRow currentTest currentTest.stepIndex)))
+                    (Browser.Dom.getElement stepListId)
+                    (Browser.Dom.getViewportOf stepListId)
+            )
+        |> Task.andThen
+            (\{ top, height, viewport } ->
+                if top < viewport.y + 40 || top + height > viewport.y + viewport.height - 40 then
+                    Browser.Dom.setViewportOf stepListId 0 (top - viewport.height / 3)
+
+                else
+                    Task.succeed ()
+            )
+        |> Task.attempt (\_ -> NoOp)
+
+
+stepListId : String
+stepListId =
+    "e2e-steps"
+
+
+stepRowId : Int -> String
+stepRowId stepIndex =
+    "e2e-step-" ++ String.fromInt stepIndex
+
+
+toggleGroup :
+    Int
+    -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+    -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+toggleGroup startIndex test =
+    updateTimelineViewData
+        { test
+            | collapsedGroups =
+                if SeqSet.member startIndex test.collapsedGroups then
+                    SeqSet.remove startIndex test.collapsedGroups
+
+                else
+                    SeqSet.insert startIndex test.collapsedGroups
+        }
+
+
+{-| Where to start looking at a test: at what went wrong, or else when the first screen shows up.
+-}
+firstInterestingStep : Array (Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel) -> Int
+firstInterestingStep steps =
+    let
+        firstWhere : (Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Bool) -> Maybe Int
+        firstWhere predicate =
+            Array.toIndexedList steps
+                |> List.filter (\( _, step ) -> predicate step)
+                |> List.head
+                |> Maybe.map Tuple.first
+    in
+    case firstWhere (\step -> not (List.isEmpty step.testErrors)) of
+        Just index ->
+            index
+
+        Nothing ->
+            firstWhere (\step -> not (SeqDict.isEmpty step.frontends)) |> Maybe.withDefault 0
 
 
 getButtonPosition :
@@ -6671,7 +6968,7 @@ checkCachedElmValue ( Model model, cmdA ) =
                                             case
                                                 currentStepIndex
                                                     currentTest.timelineIndex
-                                                    (visibleStepIndex currentTest)
+                                                    (shownStepIndex currentTest)
                                                     currentTest.collapsedGroups
                                                     currentTest.steps
                                                     currentTest.precomputed
@@ -6694,7 +6991,7 @@ checkCachedElmValue ( Model model, cmdA ) =
                                     in
                                     { currentTest
                                         | steps =
-                                            case currentTest.diffWithIndex of
+                                            case compareWith currentTest of
                                                 Just previousIndex ->
                                                     updateAt
                                                         previousIndex
@@ -7230,52 +7527,92 @@ view :
     Model toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
     -> Browser.Document (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
 view (Model model) =
-    { title = "Test viewer"
-    , body =
-        case model.tests of
-            Just (Ok tests) ->
-                case model.currentTest of
-                    Just testView_ ->
-                        case getAt testView_.index (flattenEndToEndTestGroup tests) of
-                            Just instructions ->
-                                case model.onlyClient of
-                                    Just { clientId } ->
-                                        onlyClientView clientId instructions testView_
-
-                                    Nothing ->
-                                        testView model.windowSize instructions testView_
+    case ( model.tests, model.currentTest ) of
+        ( Just (Ok tests), Just testView_ ) ->
+            case List.filter (\test -> test.index == testView_.index) (testsWithGroups tests) of
+                { groups, instructions } :: _ ->
+                    { title = testView_.testName
+                    , body =
+                        case model.onlyClient of
+                            Just { clientId } ->
+                                onlyClientView clientId instructions testView_
 
                             Nothing ->
-                                [ overviewContainer
-                                    [ Html.b
-                                        [ Html.Attributes.style "color" errorColor
-                                        , Html.Attributes.style "padding" "4px"
-                                        ]
-                                        [ Html.text "Invalid index for tests" ]
-                                    ]
-                                ]
+                                testView model.windowSize groups testView_
+                    }
 
-                    Nothing ->
-                        [ overview tests model.testResults ]
+                [] ->
+                    messageView "This test isn't there anymore."
 
-            Just (Err error) ->
-                [ overviewContainer
-                    [ Html.b
-                        [ Html.Attributes.style "color" errorColor
-                        , Html.Attributes.style "padding" "4px"
-                        ]
-                        [ Html.text (fileLoadErrorToString error) ]
-                    ]
-                ]
+        ( Just (Ok tests), Nothing ) ->
+            { title = "End-to-end tests", body = overview model.search (testsWithGroups tests) model.testResults }
 
-            Nothing ->
-                [ overviewContainer
-                    [ Html.div
-                        [ defaultFontColor ]
-                        [ text "Loading files for tests..." ]
-                    ]
-                ]
+        ( Just (Err error), _ ) ->
+            messageView (fileLoadErrorToString error)
+
+        ( Nothing, _ ) ->
+            messageView "Loading the files your tests use…"
+
+
+messageView : String -> Browser.Document (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+messageView message =
+    { title = "End-to-end tests"
+    , body =
+        viewerContainer
+            [ Html.header [ class "e2e-bar" ] [ Html.div [ class "e2e-path" ] [ Html.h1 [] [ Html.text "End-to-end tests" ] ] ]
+            , Html.div [ class "e2e-empty" ] [ Html.p [] [ Html.text message ] ]
+            ]
     }
+
+
+class : String -> Html.Attribute msg
+class =
+    Html.Attributes.class
+
+
+viewerContainer : List (Html msg) -> List (Html msg)
+viewerContainer body =
+    [ Effect.ViewerStyle.view
+    , Html.div [ class "e2e-viewer" ] body
+    ]
+
+
+toolButton : { icon : Icon, label : String, title : String, isPressed : Bool, class : String, onPress : msg } -> Html msg
+toolButton config =
+    Html.button
+        [ class ("e2e-button " ++ config.class)
+        , Html.Attributes.attribute "aria-pressed" (boolToString config.isPressed)
+        , Html.Attributes.title config.title
+        , Html.Events.onClick config.onPress
+        ]
+        [ Icon.view 16 config.icon, Html.span [] [ Html.text config.label ] ]
+
+
+choice : String -> List { label : String, title : String, isPressed : Bool, onPress : msg } -> Html msg
+choice name options =
+    Html.div
+        [ class "e2e-choice", Html.Attributes.attribute "role" "group", Html.Attributes.attribute "aria-label" name ]
+        (List.map
+            (\option ->
+                Html.button
+                    [ class "e2e-button"
+                    , Html.Attributes.attribute "aria-pressed" (boolToString option.isPressed)
+                    , Html.Attributes.title option.title
+                    , Html.Events.onClick option.onPress
+                    ]
+                    [ Html.text option.label ]
+            )
+            options
+        )
+
+
+boolToString : Bool -> String
+boolToString bool =
+    if bool then
+        "true"
+
+    else
+        "false"
 
 
 {-| -}
@@ -7314,229 +7651,254 @@ getAt index list =
     List.drop index list |> List.head
 
 
-{-| -}
-overview :
+type alias ListedTest toBackend frontendMsg frontendModel toFrontend backendMsg backendModel =
+    { index : Int
+    , groups : List String
+    , instructions : EndToEndTestHelper toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+    }
+
+
+{-| In the same order as flattenEndToEndTestGroup
+-}
+testsWithGroups :
     List (EndToEndTest toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+    -> List (ListedTest toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+testsWithGroups tests =
+    let
+        helper :
+            List String
+            -> List (EndToEndTest toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+            -> List ( List String, EndToEndTestHelper toBackend frontendMsg frontendModel toFrontend backendMsg backendModel )
+        helper groups list =
+            List.concatMap
+                (\testOrGroup ->
+                    case testOrGroup of
+                        EndToEndTest test ->
+                            [ ( groups, test ) ]
+
+                        EndToEndTestGroup name tests2 ->
+                            helper (groups ++ [ name ]) tests2
+                )
+                list
+    in
+    helper [] tests
+        |> List.indexedMap (\index ( groups, test ) -> { index = index, groups = groups, instructions = test })
+
+
+overview :
+    String
+    -> List (ListedTest toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
     -> List (Result TestError ())
-    -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
-overview tests testResults_ =
-    case tests of
-        [] ->
-            overviewContainer
-                [ Html.div
-                    [ defaultFontColor
-                    , Html.Attributes.style "padding" "4px"
+    -> List (Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel))
+overview search tests testResults =
+    let
+        rows : List { index : Int, groups : List String, name : String, result : Maybe (Result TestError ()) }
+        rows =
+            List.map2
+                (\test result -> { index = test.index, groups = test.groups, name = getTestName test.instructions, result = result })
+                tests
+                (List.map Just testResults ++ List.repeat (List.length tests - List.length testResults) Nothing)
+
+        matching : List { index : Int, groups : List String, name : String, result : Maybe (Result TestError ()) }
+        matching =
+            List.filter (\row -> Effect.StepText.matches search (String.join " " (row.groups ++ [ row.name ]))) rows
+
+        failed : List { index : Int, groups : List String, name : String, result : Maybe (Result TestError ()) }
+        failed =
+            List.filter (\row -> hasFailed row.result) matching
+
+        failedCount : Int
+        failedCount =
+            List.length (List.filter (\row -> hasFailed row.result) rows)
+
+        finished : Int
+        finished =
+            List.length testResults
+
+        total : Int
+        total =
+            List.length tests
+
+        summary : String
+        summary =
+            if finished < total then
+                String.fromInt finished ++ " of " ++ String.fromInt total ++ " finished"
+
+            else if failedCount == 0 then
+                String.fromInt total ++ " passed"
+
+            else
+                String.fromInt (total - failedCount) ++ " passed"
+    in
+    viewerContainer
+        [ Html.header
+            [ class "e2e-bar" ]
+            [ Html.div
+                [ class "e2e-path" ]
+                [ Html.h1 [] [ Html.text "End-to-end tests" ]
+                , Html.span
+                    [ class "e2e-summary", Html.Attributes.attribute "role" "status" ]
+                    [ Html.text summary
+                    , if failedCount == 0 then
+                        Html.text ""
+
+                      else
+                        Html.span [ class "e2e-failed" ] [ Html.text (", " ++ String.fromInt failedCount ++ " failed") ]
                     ]
-                    [ Html.text "You don't have any tests written yet!" ]
                 ]
+            , Html.label
+                [ class "e2e-search" ]
+                [ Icon.view 16 Icon.Search
+                , Html.input
+                    [ Html.Attributes.type_ "search"
+                    , Html.Attributes.placeholder "Find a test"
+                    , Html.Attributes.attribute "aria-label" "Find a test"
+                    , Html.Attributes.value search
+                    , Html.Events.onInput TypedSearch
+                    ]
+                    []
+                ]
+            ]
+        , Html.main_
+            [ class "e2e-tests" ]
+            [ Html.div
+                [ class "e2e-tests-inner" ]
+                (if List.isEmpty tests then
+                    [ Html.div
+                        [ class "e2e-empty" ]
+                        [ Html.p [] [ Html.text "There aren't any tests yet. Write one with Effect.Test.start and pass it to the viewer." ] ]
+                    ]
+
+                 else if List.isEmpty matching then
+                    [ Html.div
+                        [ class "e2e-empty" ]
+                        [ Html.p [] [ Html.text ("No test has \"" ++ search ++ "\" in its name.") ]
+                        , Html.button
+                            [ class "e2e-button", Html.Attributes.attribute "aria-pressed" "true", Html.Events.onClick (TypedSearch "") ]
+                            [ Html.text "Show every test" ]
+                        ]
+                    ]
+
+                 else
+                    (if List.isEmpty failed then
+                        []
+
+                     else
+                        [ testSection True "Failed" failed ]
+                    )
+                        ++ List.map
+                            (\( groups, inGroup ) ->
+                                testSection
+                                    False
+                                    (if List.isEmpty groups then
+                                        if List.isEmpty failed && List.all (\row -> List.isEmpty row.groups) matching then
+                                            ""
+
+                                        else
+                                            "Tests"
+
+                                     else
+                                        String.join " / " groups
+                                    )
+                                    inGroup
+                            )
+                            (neighboursBy .groups matching)
+                )
+            ]
+        ]
+
+
+hasFailed : Maybe (Result TestError ()) -> Bool
+hasFailed result =
+    case result of
+        Just (Err _) ->
+            True
 
         _ ->
-            overviewHelper 0 testResults_ tests |> .elements |> List.reverse |> overviewContainer
+            False
 
 
-overviewHelper :
-    Int
-    -> List (Result TestError ())
-    -> List (EndToEndTest toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
-    ->
-        { index : Int
-        , testResults : List (Result TestError ())
-        , elements : List (Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel))
-        }
-overviewHelper initialIndex testResults tests =
-    List.foldl
-        (\testGroup2 state ->
-            case testGroup2 of
-                EndToEndTest test2 ->
-                    case state.testResults of
-                        head :: rest ->
-                            { index = state.index + 1
-                            , testResults = rest
-                            , elements = testResultRow state.index test2 (Just head) :: state.elements
-                            }
+neighboursBy : (a -> b) -> List a -> List ( b, List a )
+neighboursBy toKey list =
+    List.foldr
+        (\item groups ->
+            case groups of
+                ( key, items ) :: rest ->
+                    if key == toKey item then
+                        ( key, item :: items ) :: rest
 
-                        [] ->
-                            { index = state.index + 1
-                            , testResults = []
-                            , elements =
-                                testResultRow state.index test2 Nothing :: state.elements
-                            }
+                    else
+                        ( toKey item, [ item ] ) :: groups
 
-                EndToEndTestGroup name testGroups ->
-                    let
-                        data :
-                            { index : Int
-                            , testResults : List (Result TestError ())
-                            , elements : List (Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel))
-                            }
-                        data =
-                            overviewHelper state.index state.testResults testGroups
-                    in
-                    { index = data.index
-                    , testResults = data.testResults
-                    , elements =
-                        Html.div
-                            [ Html.Attributes.style "padding" "8px" ]
-                            [ Html.div
-                                [ Html.Attributes.style "border" "1px rgb(100,100,100) solid"
-                                , Html.Attributes.style "border-radius" "4px"
-                                , Html.Attributes.style "padding" "8px"
-                                ]
-                                (Html.div
-                                    [ Html.Attributes.style "color" "rgb(255,255,255)"
-                                    , Html.Attributes.style "padding-bottom" "4px"
-                                    , Html.Attributes.style "font-weight" "700"
-                                    ]
-                                    [ Html.text name ]
-                                    :: List.reverse data.elements
-                                )
-                            ]
-                            :: state.elements
-                    }
+                [] ->
+                    [ ( toKey item, [ item ] ) ]
         )
-        { index = initialIndex, testResults = testResults, elements = [] }
-        tests
+        []
+        list
 
 
-testResultRow :
-    Int
-    -> EndToEndTestHelper toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
-    -> Maybe (Result TestError ())
+testSection :
+    Bool
+    -> String
+    -> List { index : Int, groups : List String, name : String, result : Maybe (Result TestError ()) }
     -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
-testResultRow index test testResult =
-    Html.div
-        [ Html.Attributes.style "padding-bottom" "4px" ]
-        [ button (PressedViewTest index) (getTestName test)
-        , case testResult of
-            Just (Ok ()) ->
-                Html.span
-                    [ Html.Attributes.style "color" "rgb(0, 200, 0)"
-                    , Html.Attributes.style "padding" "4px"
-                    ]
-                    [ Html.text "Passed" ]
+testSection showErrors name rows =
+    Html.section
+        [ class "e2e-section" ]
+        [ if name == "" then
+            Html.text ""
 
-            Just (Err head) ->
-                let
-                    error =
-                        testErrorToString head
-                in
-                Html.b
-                    [ Html.Attributes.style "color" errorColor
-                    , Html.Attributes.style "padding" "4px"
-                    , Html.Attributes.style "white-space" "pre-wrap"
+          else
+            Html.h2
+                [ class "e2e-section-title" ]
+                [ Html.text name
+                , Html.span
+                    []
+                    [ Html.text
+                        (case List.length rows of
+                            1 ->
+                                "1 test"
+
+                            count ->
+                                String.fromInt count ++ " tests"
+                        )
                     ]
-                    [ Html.text error ]
+                ]
+        , Html.ul [] (List.map (\row -> Html.li [] [ testResultRow showErrors row.index row.name row.result ]) rows)
+        ]
+
+
+testResultRow : Bool -> Int -> String -> Maybe (Result TestError ()) -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+testResultRow showErrors index name testResult =
+    Html.button
+        [ class "e2e-test", Html.Events.onClick (PressedViewTest index) ]
+        (case testResult of
+            Just (Ok ()) ->
+                [ testStatus "e2e-passed" "Passed" Icon.Check, Html.span [] [ Html.text name ] ]
+
+            Just (Err error) ->
+                [ testStatus "e2e-failed" "Failed" Icon.Cross
+                , Html.span [] [ Html.text name ]
+                , if showErrors then
+                    Html.pre [] [ Html.text (testErrorToString error) ]
+
+                  else
+                    Html.text ""
+                ]
 
             Nothing ->
-                Html.text ""
+                [ testStatus "" "Not finished" Icon.Dot, Html.span [] [ Html.text name ] ]
+        )
+
+
+testStatus : String -> String -> Icon -> Html msg
+testStatus extraClass label icon =
+    Html.span
+        [ class ("e2e-test-status " ++ extraClass)
+        , Html.Attributes.attribute "role" "img"
+        , Html.Attributes.attribute "aria-label" label
         ]
-
-
-overviewContainer : List (Html msg) -> Html msg
-overviewContainer body =
-    Html.div
-        [ Html.Attributes.style "padding" "8px"
-        , Html.Attributes.style "font-family" "arial"
-        , Html.Attributes.style "font-size" "16px"
-        , darkBackground
-        , Html.Attributes.style "min-height" "100vh"
-        ]
-        (titleText "End-to-end test viewer" :: body)
-
-
-{-| -}
-darkBackground : Html.Attribute msg
-darkBackground =
-    Html.Attributes.style "background-color" darkColor
-
-
-darkColor : String
-darkColor =
-    "rgba(0,0,0,0.9)"
-
-
-{-| -}
-button : msg -> String -> Html msg
-button onPress text_ =
-    Html.button
-        [ Html.Events.onClick onPress
-        , Html.Attributes.style "padding" "8px"
-        , Html.Attributes.style "color" "rgb(10,10,10)"
-        , Html.Attributes.style "background-color" "rgb(240,240,240)"
-        , Html.Attributes.style "border-width" "0px"
-        , Html.Attributes.style "border-radius" "4px"
-        ]
-        [ Html.text text_ ]
-
-
-{-| -}
-overlayButton : msg -> String -> Html msg
-overlayButton onPress text_ =
-    Html.button
-        [ Html.Events.onClick onPress
-        , Html.Attributes.style "padding" "2px"
-        , Html.Attributes.style "margin" "0px"
-        , Html.Attributes.style "color" "rgb(10,10,10)"
-        , Html.Attributes.style "background-color" "rgb(240,240,240)"
-        , Html.Attributes.style "border-color" "rgb(250,250,250)"
-        , Html.Attributes.style "border-width" "1px"
-        , Html.Attributes.style "border-radius" "4px"
-        , Html.Attributes.style "border-style" "solid"
-        , Html.Attributes.style "font-family" "arial"
-        , Html.Attributes.style "font-size" "14px"
-        , Html.Attributes.style "font-weight" "regular"
-        , Html.Attributes.style "line-height" "1"
-        ]
-        [ Html.text text_ ]
-
-
-{-| -}
-overlaySelectButton : Bool -> msg -> String -> Html msg
-overlaySelectButton isSelected onPress text_ =
-    Html.button
-        [ Html.Events.onClick onPress
-        , Html.Attributes.style "padding" "2px"
-        , Html.Attributes.style "color" "rgb(10,10,10)"
-        , Html.Attributes.style
-            "background-color"
-            (if isSelected then
-                "rgb(180,200,255)"
-
-             else
-                "rgb(240,240,240)"
-            )
-        , Html.Attributes.style "border-color" "rgb(250,250,250)"
-        , Html.Attributes.style "border-width" "1px"
-        , Html.Attributes.style "border-radius" "4px"
-        , Html.Attributes.style "border-style" "solid"
-        , Html.Attributes.style "font-family" "arial"
-        , Html.Attributes.style "font-size" "14px"
-        , Html.Attributes.style "font-weight" "regular"
-        , Html.Attributes.style "line-height" "1"
-        ]
-        [ Html.text text_ ]
-
-
-{-| -}
-text : String -> Html msg
-text text_ =
-    Html.div [ Html.Attributes.style "padding" "4px" ] [ Html.text text_ ]
-
-
-{-| -}
-titleText : String -> Html msg
-titleText text_ =
-    Html.h1
-        [ Html.Attributes.style "font-size" "20px"
-        , defaultFontColor
-        ]
-        [ Html.text text_ ]
-
-
-{-| -}
-defaultFontColor : Html.Attribute msg
-defaultFontColor =
-    Html.Attributes.style "color" "rgb(240,240,240)"
+        [ Icon.view 16 icon ]
 
 
 {-| -}
@@ -7816,7 +8178,7 @@ eventLabel eventType =
                 UserWheelEvent htmlId ->
                     "Scrolled mouse wheel on " ++ Effect.Browser.Dom.idToString htmlId
 
-                UserCustomEvent htmlId value ->
+                UserCustomEvent htmlId _ value ->
                     "Custom event on "
                         ++ Effect.Browser.Dom.idToString htmlId
                         ++ " with "
@@ -7930,89 +8292,858 @@ eventLabel eventType =
                 ++ reason
 
 
-{-| -}
-currentStepText :
-    Int
-    -> Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
-    -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
-    -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
-currentStepText stepIndex currentStep testView_ =
+{-| What's happening in this step, and the choice between the moment before and after it.
+-}
+currentStepView : Int -> Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+currentStepView stepIndex currentStep testView_ =
     let
-        fullMsg : String
-        fullMsg =
-            eventLabel currentStep.eventType
-
         moreChecks : List (Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
         moreChecks =
             foldedChecks stepIndex testView_
+
+        moment : Moment
+        moment =
+            shownMoment currentStep testView_
     in
     Html.div
-        [ Html.Attributes.style "padding" "4px"
-        , Html.Attributes.title (fullMsg :: List.map (.eventType >> eventLabel) moreChecks |> String.join "\n")
+        [ class "e2e-now" ]
+        [ Html.button
+            [ class "e2e-button e2e-icon-button"
+            , Html.Attributes.attribute "aria-label" "Previous step"
+            , Html.Attributes.title "Previous step (left arrow)"
+            , Html.Attributes.disabled (nextStep -1 testView_ == Nothing)
+            , Html.Events.onClick (PressedArrowKey ArrowLeft)
+            ]
+            [ Icon.view 16 Icon.ChevronLeft ]
+        , Html.span
+            [ class "e2e-count" ]
+            [ Html.b [] [ Html.text (stepNumber testView_ stepIndex) ]
+            , Html.text (" / " ++ stepNumber testView_ (Array.length testView_.steps - 1))
+            ]
+        , Html.button
+            [ class "e2e-button e2e-icon-button"
+            , Html.Attributes.attribute "aria-label" "Next step"
+            , Html.Attributes.title "Next step (right arrow)"
+            , Html.Attributes.disabled (nextStep 1 testView_ == Nothing)
+            , Html.Events.onClick (PressedArrowKey ArrowRight)
+            ]
+            [ Icon.view 16 Icon.ChevronRight ]
+        , Html.div
+            [ class "e2e-now-text"
+            , Html.Attributes.attribute "role" "status"
+            , Html.Attributes.title (currentStep :: moreChecks |> List.map (.eventType >> eventLabel) |> String.join "\n")
+            ]
+            (List.map partView (stepText (headline stepIndex currentStep testView_))
+                ++ [ Html.span
+                        [ class "e2e-now-more" ]
+                        [ Html.text
+                            (case List.length moreChecks of
+                                0 ->
+                                    ""
+
+                                1 ->
+                                    " and 1 more check"
+
+                                count ->
+                                    " and " ++ String.fromInt count ++ " more checks"
+                            )
+                        ]
+                   ]
+            )
+        , if effectStepIndex stepIndex testView_ == stepIndex then
+            Html.text ""
+
+          else
+            choice "Moment"
+                [ { label = "Before"
+                  , title = "The moment before this step (b)"
+                  , isPressed = moment == Before
+                  , onPress = PressedMoment Before
+                  }
+                , { label = "After"
+                  , title = "Once this step has had its effect (b)"
+                  , isPressed = moment == After
+                  , onPress = PressedMoment After
+                  }
+                ]
+        , if testView_.showAllClients || List.length (clientsInTest testView_) < 2 then
+            Html.text ""
+
+          else
+            Html.button
+                [ class "e2e-button", Html.Events.onClick PressedShowAllClients ]
+                [ Icon.view 16 Icon.Grid, Html.text "Show everyone" ]
         ]
-        [ " "
-            ++ stepNumber testView_ stepIndex
-            ++ "/"
-            ++ stepNumber testView_ (Array.length testView_.steps - 1)
-            ++ (" " ++ ellipsis2 100 fullMsg)
-            ++ (case List.length moreChecks of
-                    0 ->
-                        ""
-
-                    1 ->
-                        " and 1 more check"
-
-                    count ->
-                        " and " ++ String.fromInt count ++ " more checks"
-               )
-            ++ timeSincePreviousStep stepIndex currentStep testView_
-            |> Html.text
-        ]
 
 
-{-| Counts only the steps that aren't folded into another one.
+{-| Checks that come right after each other are one step. "Check global state" doesn't say much, so if there's one that says what it looks for, use that one's words.
 -}
-stepNumber : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Int -> String
-stepNumber testView_ stepIndex =
-    adjustColumnIndex testView_.precomputed.foldedRanges stepIndex + 1 |> String.fromInt
-
-
-{-| With timers folded away, a long wait doesn't look any different from a short one, so say it.
--}
-timeSincePreviousStep :
-    Int
-    -> Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
-    -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
-    -> String
-timeSincePreviousStep stepIndex currentStep testView_ =
-    case ( testView_.showEveryStep, Array.get (foldedInto testView_.precomputed.foldedRanges (stepIndex - 1)) testView_.steps ) of
-        ( False, Just previousStep ) ->
-            let
-                seconds : Int
-                seconds =
-                    (Time.posixToMillis currentStep.time - Time.posixToMillis previousStep.time) // 1000
-            in
-            if seconds < 1 then
-                ""
-
-            else if seconds < 120 then
-                " (" ++ String.fromInt seconds ++ "s later)"
-
-            else
-                " (" ++ String.fromInt (seconds // 60) ++ "min later)"
-
-        _ ->
-            ""
-
-
-{-| -}
-ellipsis2 : Int -> String -> String
-ellipsis2 maxChars text2 =
-    if String.length text2 > maxChars then
-        String.left (maxChars - 3) text2 ++ "..."
+headline : Int -> Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+headline stepIndex event testView_ =
+    if describesCheck event || not (isCheck event.eventType) || not (List.isEmpty event.testErrors) then
+        event
 
     else
-        text2
+        List.filter describesCheck (foldedChecks stepIndex testView_) |> List.head |> Maybe.withDefault event
+
+
+describesCheck : Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Bool
+describesCheck event =
+    case event.eventType of
+        CheckStateEvent { checkType } ->
+            case checkType of
+                CheckFrontendView _ describe ->
+                    describe () /= Nothing
+
+                _ ->
+                    False
+
+        _ ->
+            False
+
+
+partView : Part -> Html msg
+partView part =
+    case part of
+        Words text ->
+            Html.text text
+
+        Code text ->
+            Html.span [ class "e2e-code" ] [ Html.text text ]
+
+        Quoted text ->
+            Html.span [ class "e2e-quoted" ] [ Html.text ("“" ++ text ++ "”") ]
+
+
+{-| The step you get to with the arrow keys
+-}
+nextStep : Int -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Maybe Int
+nextStep direction testView_ =
+    let
+        timeline : CurrentTimeline
+        timeline =
+            currentTimeline testView_.timelineIndex testView_.precomputed.timelines
+    in
+    if testView_.showAllClients || not testView_.showEveryStep then
+        neighbouringStep direction (visibleStepIndex testView_ + direction) testView_
+
+    else if direction > 0 then
+        nextTimelineStep False (visibleStepIndex testView_) timeline testView_
+            |> Maybe.map Tuple.first
+
+    else
+        previousTimelineStep
+            True
+            False
+            (visibleStepIndex testView_)
+            timeline
+            testView_.steps
+            testView_.collapsedGroups
+            testView_.precomputed
+            |> Maybe.map Tuple.first
+
+
+{-| With the main steps, what a step led to is folded into it. This is the last thing it led to, not counting what only happened after more than a second.
+-}
+effectStepIndex : Int -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Int
+effectStepIndex stepIndex testView_ =
+    case
+        ( Array.get stepIndex testView_.steps
+        , List.filter (\range -> range.startIndex == stepIndex) testView_.precomputed.foldedRanges
+        )
+    of
+        ( Just step, range :: _ ) ->
+            if isCheck step.eventType then
+                stepIndex
+
+            else
+                Array.slice (stepIndex + 1) (range.endIndex + 1) testView_.steps
+                    |> Array.foldl
+                        (\later index ->
+                            if Time.posixToMillis later.time - Time.posixToMillis step.time <= 1000 then
+                                index + 1
+
+                            else
+                                index
+                        )
+                        stepIndex
+
+        _ ->
+            stepIndex
+
+
+{-| Someone taps a button: start with the button they're about to tap. For anything else, start with what it did.
+-}
+shownMoment : Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Moment
+shownMoment step testView_ =
+    case ( testView_.moment, step.eventType ) of
+        ( Just moment, _ ) ->
+            moment
+
+        ( Nothing, UserInputEvent _ ) ->
+            Before
+
+        ( Nothing, _ ) ->
+            After
+
+
+{-| The step whose screens and models we're looking at
+-}
+shownStepIndex : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Int
+shownStepIndex testView_ =
+    let
+        stepIndex : Int
+        stepIndex =
+            visibleStepIndex testView_
+    in
+    case Array.get stepIndex testView_.steps of
+        Just step ->
+            case shownMoment step testView_ of
+                Before ->
+                    stepIndex
+
+                After ->
+                    effectStepIndex stepIndex testView_
+
+        Nothing ->
+            stepIndex
+
+
+{-| Which earlier step the model gets compared with: the one you picked, or else the last one before this step.
+-}
+compareWith : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Maybe Int
+compareWith testView_ =
+    case ( testView_.diffWithIndex, testView_.showChanges ) of
+        ( Just index, _ ) ->
+            Just index
+
+        ( Nothing, True ) ->
+            let
+                timelineStep : Int -> Maybe Int
+                timelineStep index =
+                    currentStepIndex testView_.timelineIndex index testView_.collapsedGroups testView_.steps testView_.precomputed
+            in
+            case neighbouringStep -1 (visibleStepIndex testView_ - 1) testView_ of
+                Just previous ->
+                    let
+                        previousIndex : Maybe Int
+                        previousIndex =
+                            timelineStep (effectStepIndex previous testView_)
+                    in
+                    if previousIndex == timelineStep (shownStepIndex testView_) then
+                        Nothing
+
+                    else
+                        previousIndex
+
+                Nothing ->
+                    Nothing
+
+        ( Nothing, False ) ->
+            Nothing
+
+
+stepNumber : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Int -> String
+stepNumber testView_ stepIndex =
+    Array.get stepIndex testView_.precomputed.stepNumbers |> Maybe.withDefault 1 |> String.fromInt
+
+
+{-| Steps that are folded into another one have the same number as that one. The start and end of a group don't get a number of their own.
+-}
+stepNumbers : List CollapsableRange -> Array (Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel) -> Array Int
+stepNumbers foldedRanges steps =
+    Array.foldl
+        (\step state ->
+            let
+                number : Int
+                number =
+                    if isGroupEdge step.eventType || isEventHidden foldedRanges state.index then
+                        state.number
+
+                    else
+                        state.number + 1
+            in
+            { index = state.index + 1, number = number, numbers = max 1 number :: state.numbers }
+        )
+        { index = 0, number = 0, numbers = [] }
+        steps
+        |> .numbers
+        |> List.reverse
+        |> Array.fromList
+
+
+isGroupEdge : EventType toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Bool
+isGroupEdge eventType =
+    case eventType of
+        CollapsableGroupStart _ ->
+            True
+
+        CollapsableGroupEnd _ ->
+            True
+
+        _ ->
+            False
+
+
+{-| Sessions usually have a name you gave them in the test, so use that. Someone who opens a second tab or reloads gets a number behind it.
+-}
+timelineNames : Array CurrentTimeline -> Array (Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel) -> SeqDict CurrentTimeline String
+timelineNames timelines steps =
+    let
+        sessions : SeqDict ClientId String
+        sessions =
+            Array.foldl
+                (\step dict ->
+                    case step.eventType of
+                        FrontendInitEvent { clientId } ->
+                            case SeqDict.get clientId step.frontends of
+                                Just frontend ->
+                                    SeqDict.insert clientId (Effect.Lamdera.sessionIdToString frontend.sessionId) dict
+
+                                Nothing ->
+                                    dict
+
+                        _ ->
+                            dict
+                )
+                SeqDict.empty
+                steps
+    in
+    Array.foldl
+        (\timeline state ->
+            case timeline of
+                BackendTimeline ->
+                    { state | names = SeqDict.insert timeline "Backend" state.names }
+
+                FrontendTimeline clientId ->
+                    let
+                        session : String
+                        session =
+                            SeqDict.get clientId sessions |> Maybe.withDefault (Effect.Lamdera.clientIdToString clientId)
+
+                        count : Int
+                        count =
+                            SeqDict.get session state.counts |> Maybe.withDefault 0
+                    in
+                    { counts = SeqDict.insert session (count + 1) state.counts
+                    , names =
+                        SeqDict.insert
+                            timeline
+                            (if count == 0 then
+                                session
+
+                             else
+                                session ++ " " ++ String.fromInt (count + 1)
+                            )
+                            state.names
+                    }
+        )
+        { counts = SeqDict.empty, names = SeqDict.empty }
+        timelines
+        |> .names
+
+
+timelineName : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> CurrentTimeline -> String
+timelineName testView_ timeline =
+    SeqDict.get timeline testView_.precomputed.timelineNames |> Maybe.withDefault "Backend"
+
+
+{-| A few words for the step list. The icon next to it already says what kind of step it is, and `eventLabel` has the whole story.
+-}
+stepText : Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> List Part
+stepText event =
+    let
+        id : HtmlId -> Part
+        id htmlId =
+            Code ("#" ++ Effect.Browser.Dom.idToString htmlId)
+    in
+    case event.eventType of
+        BackendInitEvent _ ->
+            [ Words "Backend starts" ]
+
+        FrontendInitEvent { clientId } ->
+            case SeqDict.get clientId event.frontends of
+                Just frontend ->
+                    [ Words "Open ", Code (urlPath frontend.url) ]
+
+                Nothing ->
+                    [ Words "Open the app" ]
+
+        CheckStateEvent { checkType } ->
+            case checkType of
+                CheckFrontendView _ describe ->
+                    case describe () of
+                        Just description ->
+                            Effect.StepText.fromQuery description
+
+                        Nothing ->
+                            [ Words "Check the screen" ]
+
+                _ ->
+                    [ Words (eventLabel event.eventType) ]
+
+        CollapsableGroupStart name ->
+            [ Words name ]
+
+        CollapsableGroupEnd name ->
+            [ Words ("End of " ++ name) ]
+
+        UserInputEvent { inputType } ->
+            case inputType of
+                UserClicksButton htmlId ->
+                    [ Words "Click ", id htmlId ]
+
+                UserInputsText htmlId text ->
+                    [ Words "Type ", Quoted text, Words " into ", id htmlId ]
+
+                UserClicksLink href ->
+                    [ Words "Follow the link to ", Code href ]
+
+                UserResizesWindow { width, height } ->
+                    [ Words ("Resize the window to " ++ String.fromInt width ++ "×" ++ String.fromInt height) ]
+
+                UserPointerDownEvent htmlId _ ->
+                    [ Words "Pointer down on ", id htmlId ]
+
+                UserPointerUpEvent htmlId _ ->
+                    [ Words "Pointer up on ", id htmlId ]
+
+                UserPointerMoveEvent htmlId _ ->
+                    [ Words "Pointer moves over ", id htmlId ]
+
+                UserMouseDownEvent htmlId _ ->
+                    [ Words "Mouse down on ", id htmlId ]
+
+                UserMouseUpEvent htmlId _ ->
+                    [ Words "Mouse up on ", id htmlId ]
+
+                UserFocusEvent htmlId ->
+                    [ Words "Focus ", id htmlId ]
+
+                UserBlurEvent htmlId ->
+                    [ Words "Leave ", id htmlId ]
+
+                UserCustomEvent htmlId "submit" _ ->
+                    [ Words "Submit ", id htmlId ]
+
+                UserCustomEvent htmlId eventName _ ->
+                    [ Words "Trigger ", Quoted eventName, Words " on ", id htmlId ]
+
+                _ ->
+                    [ Words (eventLabel event.eventType) ]
+
+        _ ->
+            [ Words (eventLabel event.eventType) ]
+
+
+urlPath : Url -> String
+urlPath url =
+    url.path
+        ++ (case url.query of
+                Just query ->
+                    "?" ++ query
+
+                Nothing ->
+                    ""
+           )
+        ++ (case url.fragment of
+                Just fragment ->
+                    "#" ++ fragment
+
+                Nothing ->
+                    ""
+           )
+
+
+stepIcon : Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Icon
+stepIcon event =
+    case event.eventType of
+        UserInputEvent { inputType } ->
+            case inputType of
+                UserInputsText _ _ ->
+                    Icon.TextCursor
+
+                UserPressesKey _ _ _ ->
+                    Icon.Keyboard
+
+                UserClicksLink _ ->
+                    Icon.Link
+
+                UserResizesWindow _ ->
+                    Icon.Phone
+
+                UserCustomEvent _ _ _ ->
+                    Icon.Bolt
+
+                _ ->
+                    Icon.Pointer
+
+        CheckStateEvent _ ->
+            Icon.Eye
+
+        FrontendInitEvent _ ->
+            Icon.Phone
+
+        BackendInitEvent _ ->
+            Icon.Server
+
+        SnapshotEvent _ ->
+            Icon.Camera
+
+        TestEvent _ _ ->
+            Icon.Flag
+
+        ManuallySendToBackend _ ->
+            Icon.Bolt
+
+        ManuallySendPortEvent _ ->
+            Icon.Bolt
+
+        ManuallySendPortBytesEvent _ ->
+            Icon.Bolt
+
+        WebsocketSendStringEvent _ _ _ ->
+            Icon.Bolt
+
+        WebsocketCloseEvent _ _ _ _ ->
+            Icon.Bolt
+
+        EffectFailedEvent _ _ ->
+            Icon.Warning
+
+        NavigateBack _ ->
+            Icon.ArrowLeft
+
+        NavigateForward _ ->
+            Icon.ArrowRight
+
+        SetLatency _ _ ->
+            Icon.Signal
+
+        CollapsableGroupStart _ ->
+            Icon.ChevronDown
+
+        CollapsableGroupEnd _ ->
+            Icon.Dot
+
+        BackendUpdateEvent _ _ ->
+            if event.isFromTimer then
+                Icon.Clock
+
+            else
+                Icon.Dot
+
+        FrontendUpdateEvent _ _ _ ->
+            if event.isFromTimer then
+                Icon.Clock
+
+            else
+                Icon.Dot
+
+        UpdateFromFrontendEvent _ ->
+            Icon.Dot
+
+        UpdateFromBackendEvent _ ->
+            Icon.Dot
+
+
+{-| The row in the step list that the step is in: its own, or the one of the step or collapsed group it's folded into.
+-}
+selectedRow : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Int -> Int
+selectedRow testView_ stepIndex =
+    foldedInto (collapsedRanges testView_.collapsedGroups testView_.precomputed) stepIndex
+
+
+stepsPanel : Int -> Int -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+stepsPanel width stepIndex testView_ =
+    Html.aside
+        [ class "e2e-panel e2e-panel-steps"
+        , Html.Attributes.attribute "aria-label" "Steps"
+        , Html.Attributes.style "width" (px width)
+        ]
+        [ Html.div
+            [ class "e2e-panel-top" ]
+            [ choice "Which steps"
+                [ { label = "Main steps"
+                  , title = "What people did, what was checked, and what happened by itself (e)"
+                  , isPressed = not testView_.showEveryStep
+                  , onPress = PressedShowEveryStep False
+                  }
+                , { label = "Every step"
+                  , title = "Every update of every client and the backend (e)"
+                  , isPressed = testView_.showEveryStep
+                  , onPress = PressedShowEveryStep True
+                  }
+                ]
+            ]
+        , Html.ol
+            (class "e2e-list" :: Html.Attributes.id stepListId :: blockArrowKeys)
+            (stepRows stepIndex testView_)
+        ]
+
+
+{-| Showing every step can mean thousands of them, so only the ones around the current step are in the list.
+-}
+stepRowsPerPage : number
+stepRowsPerPage =
+    100
+
+
+stepRows : Int -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> List (Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel))
+stepRows stepIndex testView_ =
+    let
+        ranges : List CollapsableRange
+        ranges =
+            collapsedRanges testView_.collapsedGroups testView_.precomputed
+
+        selected : Int
+        selected =
+            selectedRow testView_ stepIndex
+
+        visible : List ( Int, Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel )
+        visible =
+            Array.toIndexedList testView_.steps
+                |> List.filter
+                    (\( index, event ) ->
+                        case event.eventType of
+                            CollapsableGroupEnd _ ->
+                                False
+
+                            _ ->
+                                not (isEventHidden ranges index)
+                    )
+
+        rowCount : Int
+        rowCount =
+            List.length visible
+
+        page : Int
+        page =
+            List.length (List.filter (\( index, _ ) -> index < selected) visible) // stepRowsPerPage
+
+        ( from, to ) =
+            if rowCount <= stepRowsPerPage * 3 then
+                ( 0, rowCount )
+
+            else
+                ( max 0 ((page - 1) * stepRowsPerPage), min rowCount ((page + 2) * stepRowsPerPage) )
+
+        jumpTo : Int -> String -> List (Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel))
+        jumpTo row label =
+            case getAt row visible of
+                Just ( index, _ ) ->
+                    [ Html.li [ class "e2e-more" ]
+                        [ Html.button [ class "e2e-button", Html.Events.onClick (PressedStep index) ] [ Html.text label ] ]
+                    ]
+
+                Nothing ->
+                    []
+    in
+    (if from > 0 then
+        jumpTo (from - 1) (String.fromInt from ++ " earlier steps")
+
+     else
+        []
+    )
+        ++ (List.drop from visible
+                |> List.take (to - from)
+                |> List.foldl
+                    (\( index, event ) state ->
+                        let
+                            headline2 : Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+                            headline2 =
+                                headline index event testView_
+
+                            timeline : CurrentTimeline
+                            timeline =
+                                eventTypeToTimelineType headline2.eventType
+
+                            delay : Maybe String
+                            delay =
+                                case state.previous of
+                                    Just previous ->
+                                        if testView_.showEveryStep then
+                                            Nothing
+
+                                        else
+                                            Effect.StepText.later (Time.posixToMillis event.time - Time.posixToMillis previous.time)
+
+                                    Nothing ->
+                                        Nothing
+
+                            depth : Int
+                            depth =
+                                List.length
+                                    (List.filter
+                                        (\range -> range.startIndex < index && index < range.endIndex)
+                                        testView_.precomputed.collapsableGroupRanges
+                                    )
+                        in
+                        { previous = Just event
+                        , timeline =
+                            if isGroupEdge event.eventType then
+                                state.timeline
+
+                            else
+                                Just timeline
+                        , rows =
+                            (case event.eventType of
+                                CollapsableGroupStart name ->
+                                    groupRowView (index == selected) depth index name testView_
+
+                                _ ->
+                                    Html.Lazy.lazy7
+                                        stepRowView
+                                        (index == selected)
+                                        depth
+                                        (stepNumber testView_ index)
+                                        (if state.timeline == Just timeline then
+                                            ""
+
+                                         else
+                                            timelineName testView_ timeline
+                                        )
+                                        index
+                                        (List.length (foldedChecks index testView_))
+                                        headline2
+                            )
+                                :: (case delay of
+                                        Just delay2 ->
+                                            Html.li [ class "e2e-later" ] [ Html.text delay2 ] :: state.rows
+
+                                        Nothing ->
+                                            state.rows
+                                   )
+                        }
+                    )
+                    { previous = Nothing, timeline = Nothing, rows = [] }
+                |> .rows
+                |> List.reverse
+           )
+        ++ (if to < rowCount then
+                jumpTo to (String.fromInt (rowCount - to) ++ " later steps")
+
+            else
+                []
+           )
+
+
+rowAttributes : Bool -> Int -> Int -> List (Html.Attribute msg)
+rowAttributes isSelected depth index =
+    Html.Attributes.id (stepRowId index)
+        :: Html.Attributes.style "padding-left" (px (4 + 16 * depth))
+        :: (if isSelected then
+                [ Html.Attributes.attribute "aria-current" "step" ]
+
+            else
+                []
+           )
+
+
+stepRowView : Bool -> Int -> String -> String -> Int -> Int -> Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+stepRowView isSelected depth number who index moreChecks event =
+    let
+        hasErrors : Bool
+        hasErrors =
+            not (List.isEmpty event.testErrors)
+
+        parts : List Part
+        parts =
+            stepText event
+    in
+    Html.li
+        []
+        [ Html.button
+            (Html.Attributes.classList
+                [ ( "e2e-step", True )
+                , ( "e2e-step-check", isCheck event.eventType )
+                , ( "e2e-failed", hasErrors )
+                ]
+                :: Html.Attributes.title (Effect.StepText.toString parts)
+                :: Html.Events.onClick (PressedStep index)
+                :: rowAttributes isSelected depth index
+            )
+            [ Html.span [ class "e2e-step-number" ] [ Html.text number ]
+            , Html.span
+                [ class "e2e-step-icon" ]
+                [ Icon.view 14
+                    (if hasErrors then
+                        Icon.Cross
+
+                     else
+                        stepIcon event
+                    )
+                ]
+            , Html.span
+                [ class "e2e-step-text" ]
+                (List.map partView parts
+                    ++ (if moreChecks == 0 then
+                            []
+
+                        else
+                            [ Html.text (" +" ++ String.fromInt moreChecks) ]
+                       )
+                )
+            , Html.span [ class "e2e-step-who" ] [ Html.text who ]
+            ]
+        ]
+
+
+groupRowView : Bool -> Int -> Int -> String -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+groupRowView isSelected depth index name testView_ =
+    let
+        isCollapsed : Bool
+        isCollapsed =
+            SeqSet.member index testView_.collapsedGroups
+
+        ( lastNumber, hasErrors ) =
+            case List.filter (\range -> range.startIndex == index) testView_.precomputed.collapsableGroupRanges of
+                range :: _ ->
+                    ( Array.get range.endIndex testView_.precomputed.stepNumbers |> Maybe.withDefault 0
+                    , Array.slice range.startIndex range.endIndex testView_.steps
+                        |> Array.toList
+                        |> List.any (\event -> not (List.isEmpty event.testErrors))
+                    )
+
+                [] ->
+                    ( 0, False )
+
+        count : Int
+        count =
+            lastNumber - (Array.get index testView_.precomputed.stepNumbers |> Maybe.withDefault 0)
+    in
+    Html.li
+        []
+        [ Html.button
+            (Html.Attributes.classList [ ( "e2e-step", True ), ( "e2e-group", True ), ( "e2e-failed", hasErrors && isCollapsed ) ]
+                :: Html.Attributes.attribute "aria-expanded" (boolToString (not isCollapsed))
+                :: Html.Events.onClick (PressedToggleGroup index)
+                :: rowAttributes isSelected depth index
+            )
+            [ Html.span [] []
+            , Html.span
+                [ class "e2e-step-icon" ]
+                [ Icon.view 14
+                    (if isCollapsed then
+                        Icon.ChevronRight
+
+                     else
+                        Icon.ChevronDown
+                    )
+                ]
+            , Html.span [ class "e2e-step-text" ] [ Html.text name ]
+            , Html.span
+                [ class "e2e-step-who" ]
+                [ Html.text
+                    (if count == 1 then
+                        "1 step"
+
+                     else
+                        String.fromInt count ++ " steps"
+                    )
+                ]
+            ]
+        ]
 
 
 {-| -}
@@ -8027,7 +9158,7 @@ type alias TimelineViewData toBackend frontendMsg frontendModel toFrontend backe
 {-| -}
 unselectedTimelineColor : String
 unselectedTimelineColor =
-    "#626262"
+    "#8490a5"
 
 
 timelineArrow : Int -> Int -> Int -> Int -> Html msg
@@ -8330,7 +9461,7 @@ adjustColumnIndex collapsedRanges2 columnIndex2 =
 {-| -}
 timelineRowHeight : number
 timelineRowHeight =
-    32
+    26
 
 
 {-| Everything that's hidden right now: collapsed groups, and steps that are folded into the main step they follow from.
@@ -8409,140 +9540,66 @@ isCheck eventType =
             False
 
 
-{-| -}
-timelineView :
-    Int
-    -> Int
-    -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
-    -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
-timelineView windowWidth stepIndex testView_ =
+timelineView : Int -> Int -> Int -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+timelineView windowWidth height stepIndex testView_ =
     let
-        sideBarWidth =
-            64
-
-        leftPadding =
-            4
+        namesWidth : number
+        namesWidth =
+            104
 
         currentTimeline_ : CurrentTimeline
         currentTimeline_ =
             currentTimeline testView_.timelineIndex testView_.precomputed.timelines
     in
     Html.div
-        []
-        [ Html.div
-            [ Html.Attributes.style "display" "inline-block"
-            , Html.Attributes.style "position" "relative"
-            , Html.Attributes.style "width" (px (sideBarWidth - leftPadding))
-            , Html.Attributes.style "height" (px ((List.length testView_.timelineViewData + 1) * timelineRowHeight))
-            , Html.Attributes.style "padding-left" (px leftPadding)
-            , Html.Attributes.style "font-size" "14px"
-            , Html.Attributes.style "box-sizing" "unset"
-            ]
+        [ class "e2e-timeline", Html.Attributes.style "height" (px height) ]
+        [ timelineCss
+        , Html.div
+            [ class "e2e-timeline-names", Html.Attributes.style "height" (px (timelineHeight testView_.precomputed)) ]
             (List.map
                 (\( timelineType, timeline ) ->
                     Html.button
-                        [ Html.Attributes.style "position" "absolute"
-                        , Html.Attributes.style "top" (px (timeline.rowIndex * timelineRowHeight - 4))
-                        , Html.Attributes.style
-                            "color"
-                            (if currentTimeline_ == timelineType then
-                                "white"
-
-                             else
-                                unselectedTimelineColor
-                            )
-                        , darkBackground
-                        , Html.Attributes.style "border-width" "0"
-                        , Html.Attributes.style "margin" "0"
-                        , Html.Attributes.style "padding" "4px 0 4px 0"
+                        [ class "e2e-timeline-name"
+                        , Html.Attributes.style "top" (px (timeline.rowIndex * timelineRowHeight))
+                        , Html.Attributes.attribute "aria-pressed" (boolToString (currentTimeline_ == timelineType))
+                        , Html.Attributes.title (timelineName testView_ timelineType)
                         , Html.Events.onClick (PressedTimeline timelineType)
                         ]
-                        [ Html.text
-                            (case timelineType of
-                                BackendTimeline ->
-                                    "Backend"
-
-                                FrontendTimeline clientId ->
-                                    Effect.Lamdera.clientIdToString clientId
-                            )
-                        ]
+                        [ Html.text (timelineName testView_ timelineType) ]
                 )
                 testView_.timelineViewData
             )
-        , if testView_.showModel then
-            Html.Lazy.lazy7
-                timelineViewHelperShowModel
-                testView_.collapsedGroups
-                (windowWidth - sideBarWidth - 1 {- The extra minus 1 is to account for rounding errors -})
-                testView_.timelineIndex
-                stepIndex
-                testView_.precomputed
-                testView_.timelineViewData
+        , Html.Lazy.lazy7
+            timelineViewHelper
+            testView_.collapsedGroups
+            (windowWidth - namesWidth)
+            testView_.timelineIndex
+            stepIndex
+            testView_.precomputed
+            testView_.timelineViewData
+            (if testView_.showModel then
                 testView_.diffWithIndex
 
-          else
-            Html.Lazy.lazy6
-                timelineViewHelperHideModel
-                testView_.collapsedGroups
-                (windowWidth - sideBarWidth - 1 {- The extra minus 1 is to account for rounding errors -})
-                testView_.timelineIndex
-                stepIndex
-                testView_.precomputed
-                testView_.timelineViewData
+             else
+                Nothing
+            )
         ]
 
 
-timelineViewHelperShowModel :
-    SeqSet Int
-    -> Int
-    -> Int
-    -> Int
-    -> TestViewPrecomputed
-    -> List ( CurrentTimeline, TimelineViewData toBackend frontendMsg frontendModel toFrontend backendMsg backendModel )
-    -> Maybe Int
-    -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
-timelineViewHelperShowModel collapsedGroups timelineWidth timelineIndex stepIndex precomputed timelineViewData2 diffWithIndex =
-    let
-        collapsedRanges2 : List CollapsableRange
-        collapsedRanges2 =
-            collapsedRanges collapsedGroups precomputed
+{-| One row for each timeline, and one for groups if there are any.
+-}
+timelineHeight : TestViewPrecomputed -> Int
+timelineHeight precomputed =
+    (Array.length precomputed.timelines
+        + (if List.isEmpty precomputed.collapsableGroupRanges then
+            0
 
-        timelineCount : Int
-        timelineCount =
-            List.length timelineViewData2
-
-        timelineHeight : Int
-        timelineHeight =
-            (timelineCount + 1) * timelineRowHeight + timelineViewYOffset
-    in
-    timelineCss
-        :: dynamicTimelineCss timelineCount timelineIndex
-        :: [ case diffWithIndex of
-                Just previousStep3 ->
-                    Html.div
-                        [ Html.Attributes.style "left" (px (adjustColumnIndex collapsedRanges2 previousStep3 * timelineColumnWidth))
-                        , Html.Attributes.style "width" (px timelineColumnWidth)
-                        , Html.Attributes.style "height" (px timelineHeight)
-                        , Html.Attributes.style "position" "absolute"
-                        , Effect.TreeView.oldColor
-                        , Html.Attributes.style "pointer-events" "none"
-                        ]
-                        []
-
-                _ ->
-                    Html.div [] []
-           , Html.div
-                [ Html.Attributes.style "left" (px (adjustColumnIndex collapsedRanges2 stepIndex * timelineColumnWidth))
-                , Html.Attributes.style "width" (px timelineColumnWidth)
-                , Html.Attributes.style "height" (px timelineHeight)
-                , Html.Attributes.style "position" "absolute"
-                , Effect.TreeView.newColor
-                , Html.Attributes.style "pointer-events" "none"
-                ]
-                []
-           ]
-        ++ timelineEventsView timelineIndex timelineViewData2
-        |> timelineViewContainer timelineWidth timelineHeight
+           else
+            1
+          )
+    )
+        * timelineRowHeight
+        + timelineViewYOffset
 
 
 timelineEventsView : Int -> List ( CurrentTimeline, TimelineViewData toBackend frontendMsg frontendModel toFrontend backendMsg backendModel ) -> List (Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel))
@@ -8586,41 +9643,48 @@ timelineEventsView timelineIndex timelineViewData2 =
         timelineViewData2
 
 
-timelineViewHelperHideModel :
+timelineViewHelper :
     SeqSet Int
     -> Int
     -> Int
     -> Int
     -> TestViewPrecomputed
     -> List ( CurrentTimeline, TimelineViewData toBackend frontendMsg frontendModel toFrontend backendMsg backendModel )
+    -> Maybe Int
     -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
-timelineViewHelperHideModel collapsedGroups timelineWidth timelineIndex stepIndex precomputed timelineViewData2 =
+timelineViewHelper collapsedGroups timelineWidth timelineIndex stepIndex precomputed timelineViewData2 diffWithIndex =
     let
         collapsedRanges2 : List CollapsableRange
         collapsedRanges2 =
             collapsedRanges collapsedGroups precomputed
 
-        timelineCount : Int
-        timelineCount =
-            List.length timelineViewData2
+        height : Int
+        height =
+            timelineHeight precomputed
 
-        timelineHeight : Int
-        timelineHeight =
-            (timelineCount + 1) * timelineRowHeight + timelineViewYOffset
+        column : Html.Attribute msg -> Int -> Html msg
+        column color stepIndex2 =
+            Html.div
+                [ Html.Attributes.style "left" (px (adjustColumnIndex collapsedRanges2 stepIndex2 * timelineColumnWidth))
+                , Html.Attributes.style "width" (px timelineColumnWidth)
+                , Html.Attributes.style "height" (px height)
+                , Html.Attributes.style "position" "absolute"
+                , Html.Attributes.style "pointer-events" "none"
+                , color
+                ]
+                []
     in
-    timelineCss
-        :: dynamicTimelineCss timelineCount timelineIndex
-        :: Html.div
-            [ Html.Attributes.style "left" (px (adjustColumnIndex collapsedRanges2 stepIndex * timelineColumnWidth))
-            , Html.Attributes.style "width" (px timelineColumnWidth)
-            , Html.Attributes.style "height" (px timelineHeight)
-            , Html.Attributes.style "position" "absolute"
-            , Html.Attributes.style "background-color" "rgba(255,255,255,0.4)"
-            , Html.Attributes.style "pointer-events" "none"
-            ]
-            []
+    dynamicTimelineCss (List.length timelineViewData2) timelineIndex
+        :: (case diffWithIndex of
+                Just previousStep ->
+                    column Effect.TreeView.oldColor previousStep
+
+                Nothing ->
+                    Html.div [] []
+           )
+        :: column (Html.Attributes.style "background-color" "#2c5a72") stepIndex
         :: timelineEventsView timelineIndex timelineViewData2
-        |> timelineViewContainer timelineWidth timelineHeight
+        |> timelineViewContainer timelineWidth height
 
 
 horizontalLine : Int -> Int -> Int -> String -> Html msg
@@ -8650,16 +9714,17 @@ timelineEventsViewHelper events =
 
 
 timelineViewContainer : Int -> Int -> List (Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)) -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
-timelineViewContainer timelineWidth timelineHeight items =
+timelineViewContainer timelineWidth height items =
     Html.div
-        [ Html.Attributes.style "width" (px timelineWidth)
-        , Html.Attributes.style "height" (px timelineHeight)
+        [ class "e2e-timeline-events"
+        , Html.Attributes.style "width" (px timelineWidth)
+        , Html.Attributes.style "height" (px height)
         , Html.Attributes.style "position" "relative"
         , Html.Attributes.style "overflow-x" "auto"
         , Html.Attributes.style "overflow-y" "clip"
         , Html.Events.preventDefaultOn "keydown" (decodeArrows |> Json.Decode.map (\_ -> ( NoOp, True )))
         , Html.Attributes.tabindex -1
-        , Html.Attributes.style "display" "inline-block"
+        , Html.Attributes.style "flex" "none"
         , Html.Attributes.id timelineContainerId
         , Html.Attributes.style "color" unselectedTimelineColor
         , Html.Events.on
@@ -8809,10 +9874,9 @@ dynamicTimelineCss timelineCount selectedTimeline =
 {-| -}
 timelineColumnWidth : number
 timelineColumnWidth =
-    14
+    16
 
 
-{-| -}
 eventIcon :
     SeqDict CurrentTimeline (TimelineViewData toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
     -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
@@ -8824,153 +9888,15 @@ eventIcon :
     -> List (Html msg)
 eventIcon timelines testView2 event collapsedRanges2 adjustedColumIndex columnIndex rowIndex =
     let
-        circleHelper : String -> Html msg
-        circleHelper class =
-            Html.div
-                [ Html.Attributes.style "left" (px (adjustedColumIndex * timelineColumnWidth))
-                , Html.Attributes.style "top" (px (rowIndex * timelineRowHeight + 1 + timelineViewYOffset))
-                , Html.Attributes.class class
-                ]
-                []
+        left : Int
+        left =
+            adjustedColumIndex * timelineColumnWidth
 
-        noErrors =
-            List.isEmpty event.testErrors
+        top : Int
+        top =
+            rowIndex * timelineRowHeight + 1 + timelineViewYOffset
     in
     (case event.eventType of
-        FrontendUpdateEvent _ _ _ ->
-            [ circleHelper "e2e-circle" ]
-
-        UpdateFromFrontendEvent _ ->
-            [ circleHelper "e2e-circle" ]
-
-        UpdateFromBackendEvent _ ->
-            [ circleHelper "e2e-circle" ]
-
-        BackendUpdateEvent _ _ ->
-            [ circleHelper "e2e-circle" ]
-
-        TestEvent _ _ ->
-            [ circleHelper "e2e-big-circle" ]
-
-        BackendInitEvent _ ->
-            [ circleHelper "e2e-circle" ]
-
-        FrontendInitEvent _ ->
-            [ circleHelper "e2e-circle" ]
-
-        CheckStateEvent _ ->
-            [ magnifyingGlassSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) ]
-
-        UserInputEvent data ->
-            case data.inputType of
-                UserClicksButton _ ->
-                    [ cursorSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) timelineColumnWidth ]
-
-                UserInputsText _ _ ->
-                    [ cursorTextSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) ]
-
-                UserPressesKey _ _ _ ->
-                    [ circleHelper "e2e-big-circle" ]
-
-                UserClicksLink _ ->
-                    [ simpleLinkSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) ]
-
-                UserResizesWindow _ ->
-                    [ circleHelper "e2e-big-circle" ]
-
-                UserPointerDownEvent _ _ ->
-                    [ cursorSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) timelineColumnWidth ]
-
-                UserPointerUpEvent _ _ ->
-                    [ cursorSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) timelineColumnWidth ]
-
-                UserPointerEnterEvent _ _ ->
-                    [ cursorSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) timelineColumnWidth ]
-
-                UserPointerLeaveEvent _ _ ->
-                    [ cursorSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) timelineColumnWidth ]
-
-                UserPointerOutEvent _ _ ->
-                    [ cursorSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) timelineColumnWidth ]
-
-                UserPointerMoveEvent _ _ ->
-                    [ cursorSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) timelineColumnWidth ]
-
-                UserPointerOverEvent _ _ ->
-                    [ cursorSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) timelineColumnWidth ]
-
-                UserPointerCancelEvent _ _ ->
-                    [ cursorSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) timelineColumnWidth ]
-
-                UserTouchCancelEvent _ _ ->
-                    [ circleHelper "e2e-big-circle" ]
-
-                UserTouchStartEvent _ _ ->
-                    [ circleHelper "e2e-big-circle" ]
-
-                UserTouchEndEvent _ _ ->
-                    [ circleHelper "e2e-big-circle" ]
-
-                UserTouchMoveEvent _ _ ->
-                    [ circleHelper "e2e-big-circle" ]
-
-                UserMouseEnterEvent _ _ ->
-                    [ cursorSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) timelineColumnWidth ]
-
-                UserMouseLeaveEvent _ _ ->
-                    [ cursorSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) timelineColumnWidth ]
-
-                UserMouseOutEvent _ _ ->
-                    [ cursorSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) timelineColumnWidth ]
-
-                UserMouseMoveEvent _ _ ->
-                    [ cursorSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) timelineColumnWidth ]
-
-                UserMouseOverEvent _ _ ->
-                    [ cursorSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) timelineColumnWidth ]
-
-                UserMouseUpEvent _ _ ->
-                    [ cursorSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) timelineColumnWidth ]
-
-                UserMouseDownEvent _ _ ->
-                    [ cursorSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) timelineColumnWidth ]
-
-                UserFocusEvent _ ->
-                    [ circleHelper "e2e-big-circle" ]
-
-                UserBlurEvent _ ->
-                    [ circleHelper "e2e-big-circle" ]
-
-                UserWheelEvent _ ->
-                    [ circleHelper "e2e-big-circle" ]
-
-                UserCustomEvent _ _ ->
-                    [ circleHelper "e2e-big-circle" ]
-
-        SnapshotEvent _ ->
-            [ cameraSvg (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) ]
-
-        ManuallySendToBackend _ ->
-            [ circleHelper "e2e-big-circle" ]
-
-        ManuallySendPortEvent _ ->
-            [ circleHelper "e2e-big-circle" ]
-
-        ManuallySendPortBytesEvent _ ->
-            [ circleHelper "e2e-big-circle" ]
-
-        EffectFailedEvent _ _ ->
-            [ circleHelper "e2e-circle" ]
-
-        NavigateBack _ ->
-            [ circleHelper "e2e-big-circle" ]
-
-        NavigateForward _ ->
-            [ circleHelper "e2e-big-circle" ]
-
-        SetLatency _ _ ->
-            [ circleHelper "e2e-big-circle" ]
-
         CollapsableGroupStart _ ->
             let
                 isCollapsed : Bool
@@ -8987,15 +9913,20 @@ eventIcon timelines testView2 event collapsedRanges2 adjustedColumIndex columnIn
                             adjustedColumIndex
                             (adjustColumnIndex collapsedRanges2 head.endIndex)
                             (Array.length testView2.precomputed.timelines)
-                            "white"
+                            "#a5afc0"
                         ]
 
                 [] ->
                     []
             )
-                ++ [ collapsableGroupIcon
-                        isCollapsed
-                        (adjustedColumIndex * timelineColumnWidth)
+                ++ [ timelineIcon
+                        (if isCollapsed then
+                            Icon.ChevronRight
+
+                         else
+                            Icon.ChevronDown
+                        )
+                        left
                         (Array.length testView2.precomputed.timelines * timelineRowHeight + 1 + timelineViewYOffset)
                    ]
 
@@ -9006,28 +9937,62 @@ eventIcon timelines testView2 event collapsedRanges2 adjustedColumIndex columnIn
             in
             [ Html.div
                 [ Html.Attributes.style "position" "absolute"
-                , Html.Attributes.style "left" (px (adjustedColumIndex * timelineColumnWidth + 1 + timelineColumnWidth // 2))
+                , Html.Attributes.style "left" (px (left + 1 + timelineColumnWidth // 2))
                 , Html.Attributes.style "top" (px (Array.length testView2.precomputed.timelines * timelineRowHeight + 7 - height + timelineViewYOffset))
-                , Html.Attributes.style "height" (String.fromInt height ++ "px")
+                , Html.Attributes.style "height" (px height)
                 , Html.Attributes.style "pointer-events" "none"
                 , Html.Attributes.style "width" "2px"
-                , Html.Attributes.style "background-color" "white"
+                , Html.Attributes.style "background-color" "#a5afc0"
                 ]
                 []
             ]
 
-        WebsocketSendStringEvent _ _ _ ->
-            [ circleHelper "e2e-big-circle" ]
+        _ ->
+            case stepIcon event of
+                Icon.Dot ->
+                    [ timelineDot left top ]
 
-        WebsocketCloseEvent _ _ _ _ ->
-            [ circleHelper "e2e-big-circle" ]
+                Icon.Clock ->
+                    if testView2.showEveryStep then
+                        -- Most of the steps are timers, so they shouldn't stand out here
+                        [ timelineDot left top ]
+
+                    else
+                        [ timelineIcon Icon.Clock left top ]
+
+                icon ->
+                    [ timelineIcon icon left top ]
     )
-        ++ (if noErrors then
+        ++ (if List.isEmpty event.testErrors then
                 []
 
             else
-                [ xSvg "red" (adjustedColumIndex * timelineColumnWidth) (rowIndex * timelineRowHeight + timelineViewYOffset) ]
+                [ errorMark left top ]
            )
+
+
+timelineDot : Int -> Int -> Html msg
+timelineDot left top =
+    Html.div
+        [ Html.Attributes.style "left" (px (left + 1))
+        , Html.Attributes.style "top" (px top)
+        , class "e2e-circle"
+        ]
+        []
+
+
+timelineIcon : Icon -> Int -> Int -> Html msg
+timelineIcon icon left top =
+    Html.div
+        [ class "e2e-mark", Html.Attributes.style "left" (px (left + 1)), Html.Attributes.style "top" (px top) ]
+        [ Icon.view 14 icon ]
+
+
+errorMark : Int -> Int -> Html msg
+errorMark left top =
+    Html.div
+        [ class "e2e-mark e2e-failed", Html.Attributes.style "left" (px (left + 1)), Html.Attributes.style "top" (px top) ]
+        [ Icon.view 14 Icon.Cross ]
 
 
 countCollapsedEvents :
@@ -9116,15 +10081,21 @@ countCollapsedEvents collapsedRanges2 existingTimelines adjustedColumIndex range
                             data.rowIndex * timelineRowHeight + 1 + timelineViewYOffset
                     in
                     Html.div
-                        [ Html.Attributes.style "background-color" "white"
-                        , Html.Attributes.style "left" (px left)
+                        [ Html.Attributes.style "background-color"
+                            (if data.noErrors then
+                                "#a5afc0"
+
+                             else
+                                "#ff9c94"
+                            )
+                        , Html.Attributes.style "left" (px (left + 1))
                         , Html.Attributes.style "top" (px top)
                         , Html.Attributes.style "width" "14px"
                         , Html.Attributes.style "height" "14px"
                         , Html.Attributes.style "border-radius" "4px"
                         , Html.Attributes.style "pointer-events" "none"
                         , Html.Attributes.style "position" "absolute"
-                        , Html.Attributes.style "color" "black"
+                        , Html.Attributes.style "color" "#12151c"
                         , Html.Attributes.style "font-weight" "700"
                         , Html.Attributes.style "font-size"
                             (if data.eventCount < 10 then
@@ -9136,227 +10107,14 @@ countCollapsedEvents collapsedRanges2 existingTimelines adjustedColumIndex range
                              else
                                 "8px"
                             )
+                        , Html.Attributes.style "line-height" "14px"
+                        , Html.Attributes.style "text-align" "center"
                         , Html.Attributes.style "z-index" "99"
                         ]
-                        [ Html.div
-                            [ Html.Attributes.style "text-align" "center"
-                            , Html.Attributes.style
-                                "padding-top"
-                                (if data.eventCount < 10 then
-                                    "0px"
-
-                                 else if data.eventCount < 100 then
-                                    "1px"
-
-                                 else
-                                    "2.5px"
-                                )
-                            ]
-                            [ Html.text (String.fromInt data.eventCount) ]
-                        , if data.noErrors then
-                            Html.text ""
-
-                          else
-                            xSvg "red" 4 -6
+                        [ Html.text (String.fromInt data.eventCount)
                         ]
                         :: data.arrows
             )
-
-
-collapsableGroupIcon : Bool -> Int -> Int -> Html msg
-collapsableGroupIcon isCollapsed left top =
-    Svg.svg
-        [ Svg.Attributes.width (String.fromInt timelineColumnWidth)
-        , Html.Attributes.style "left" (px left)
-        , Html.Attributes.style "top" (px top)
-        , Html.Attributes.style "position" "absolute"
-        , Svg.Attributes.viewBox "0 0 24 24"
-        , Svg.Attributes.stroke "#FFFFFF"
-        , Svg.Attributes.strokeWidth "1.8"
-        , Html.Attributes.style "pointer-events" "none"
-        , Html.Attributes.style "z-index" "99"
-        ]
-        [ Svg.rect
-            [ Svg.Attributes.x "3"
-            , Svg.Attributes.y "3"
-            , Svg.Attributes.width "18"
-            , Svg.Attributes.height "18"
-            , Svg.Attributes.fill "#000000"
-            , Svg.Attributes.strokeWidth "0"
-            ]
-            []
-        , Svg.path
-            [ Svg.Attributes.d "M18.438,20.938H5.563a2.5,2.5,0,0,1-2.5-2.5V5.564a2.5,2.5,0,0,1,2.5-2.5H18.438a2.5,2.5,0,0,1,2.5,2.5V18.438A2.5,2.5,0,0,1,18.438,20.938ZM5.563,4.064a1.5,1.5,0,0,0-1.5,1.5V18.438a1.5,1.5,0,0,0,1.5,1.5H18.438a1.5,1.5,0,0,0,1.5-1.5V5.564a1.5,1.5,0,0,0-1.5-1.5Z"
-            ]
-            []
-        , if isCollapsed then
-            Svg.path
-                [ Svg.Attributes.d "M15,12.5H12.5V15a.5.5,0,0,1-1,0V12.5H9a.5.5,0,0,1,0-1h2.5V9a.5.5,0,0,1,1,0v2.5H15A.5.5,0,0,1,15,12.5Z"
-                ]
-                []
-
-          else
-            Svg.path
-                [ Svg.Attributes.d "M9,12.5a.5.5,0,0,1,0-1h6a.5.5,0,0,1,0,1Z"
-                ]
-                []
-        ]
-
-
-{-| -}
-cameraSvg : Int -> Int -> Html msg
-cameraSvg left top =
-    Svg.svg
-        [ Svg.Attributes.width (String.fromInt timelineColumnWidth)
-        , Html.Attributes.style "left" (px left)
-        , Html.Attributes.style "top" (px top)
-        , Html.Attributes.style "position" "absolute"
-        , Svg.Attributes.viewBox "0 -10 250 400"
-        , Html.Attributes.style "pointer-events" "none"
-        ]
-        [ Svg.path
-            [ Svg.Attributes.fill "none"
-            , Svg.Attributes.stroke "black"
-            , Svg.Attributes.strokeWidth "60"
-            , Svg.Attributes.d "M208,52H182.42L170,33.34A12,12,0,0,0,160,28H96a12,12,0,0,0-10,5.34L73.57,52H48A28,28,0,0,0,20,80V192a28,28,0,0,0,28,28H208a28,28,0,0,0,28-28V80A28,28,0,0,0,208,52Zm4,140a4,4,0,0,1-4,4H48a4,4,0,0,1-4-4V80a4,4,0,0,1,4-4H80a12,12,0,0,0,10-5.34L102.42,52h51.15L166,70.66A12,12,0,0,0,176,76h32a4,4,0,0,1,4,4ZM128,84a48,48,0,1,0,48,48A48.05,48.05,0,0,0,128,84Zm0,72a24,24,0,1,1,24-24A24,24,0,0,1,128,156Z"
-            ]
-            []
-        , Svg.path
-            [ Svg.Attributes.fill "currentColor"
-            , Svg.Attributes.d "M208,52H182.42L170,33.34A12,12,0,0,0,160,28H96a12,12,0,0,0-10,5.34L73.57,52H48A28,28,0,0,0,20,80V192a28,28,0,0,0,28,28H208a28,28,0,0,0,28-28V80A28,28,0,0,0,208,52Zm4,140a4,4,0,0,1-4,4H48a4,4,0,0,1-4-4V80a4,4,0,0,1,4-4H80a12,12,0,0,0,10-5.34L102.42,52h51.15L166,70.66A12,12,0,0,0,176,76h32a4,4,0,0,1,4,4ZM128,84a48,48,0,1,0,48,48A48.05,48.05,0,0,0,128,84Zm0,72a24,24,0,1,1,24-24A24,24,0,0,1,128,156Z"
-            ]
-            []
-        ]
-
-
-{-| -}
-simpleLinkSvg : Int -> Int -> Svg msg
-simpleLinkSvg left top =
-    Svg.svg
-        [ Svg.Attributes.width (String.fromInt timelineColumnWidth)
-        , Html.Attributes.style "left" (px left)
-        , Html.Attributes.style "top" (px top)
-        , Html.Attributes.style "position" "absolute"
-        , Svg.Attributes.viewBox "10 0 240 400"
-        , Html.Attributes.style "pointer-events" "none"
-        , Html.Attributes.style "transform" "scale(-1, 1)"
-        ]
-        [ Svg.path
-            [ Svg.Attributes.fill "none"
-            , Svg.Attributes.stroke "black"
-            , Svg.Attributes.strokeWidth "60"
-            , Svg.Attributes.d "M87.5,151.52l64-64a12,12,0,0,1,17,17l-64,64a12,12,0,0,1-17-17Zm131-114a60.08,60.08,0,0,0-84.87,0L103.51,67.61a12,12,0,0,0,17,17l30.07-30.06a36,36,0,0,1,50.93,50.92L171.4,135.52a12,12,0,1,0,17,17l30.08-30.06A60.09,60.09,0,0,0,218.45,37.55ZM135.52,171.4l-30.07,30.08a36,36,0,0,1-50.92-50.93l30.06-30.07a12,12,0,0,0-17-17L37.55,133.58a60,60,0,0,0,84.88,84.87l30.06-30.07a12,12,0,0,0-17-17Z"
-            ]
-            []
-        , Svg.path
-            [ Svg.Attributes.fill "currentColor"
-            , Svg.Attributes.d "M87.5,151.52l64-64a12,12,0,0,1,17,17l-64,64a12,12,0,0,1-17-17Zm131-114a60.08,60.08,0,0,0-84.87,0L103.51,67.61a12,12,0,0,0,17,17l30.07-30.06a36,36,0,0,1,50.93,50.92L171.4,135.52a12,12,0,1,0,17,17l30.08-30.06A60.09,60.09,0,0,0,218.45,37.55ZM135.52,171.4l-30.07,30.08a36,36,0,0,1-50.92-50.93l30.06-30.07a12,12,0,0,0-17-17L37.55,133.58a60,60,0,0,0,84.88,84.87l30.06-30.07a12,12,0,0,0-17-17Z"
-            ]
-            []
-        ]
-
-
-{-| -}
-cursorTextSvg : Int -> Int -> Svg msg
-cursorTextSvg left top =
-    Svg.svg
-        [ Svg.Attributes.width (String.fromInt timelineColumnWidth)
-        , Html.Attributes.style "left" (px left)
-        , Html.Attributes.style "top" (px top)
-        , Html.Attributes.style "position" "absolute"
-        , Svg.Attributes.viewBox "10 -10 240 400"
-        , Html.Attributes.style "pointer-events" "none"
-        ]
-        [ Svg.path
-            [ Svg.Attributes.fill "none"
-            , Svg.Attributes.stroke "black"
-            , Svg.Attributes.strokeWidth "60"
-            , Svg.Attributes.d "M188,208a12,12,0,0,1-12,12H160a43.86,43.86,0,0,1-32-13.85A43.86,43.86,0,0,1,96,220H80a12,12,0,0,1,0-24H96a20,20,0,0,0,20-20V140H104a12,12,0,0,1,0-24h12V80A20,20,0,0,0,96,60H80a12,12,0,0,1,0-24H96a43.86,43.86,0,0,1,32,13.85A43.86,43.86,0,0,1,160,36h16a12,12,0,0,1,0,24H160a20,20,0,0,0-20,20v36h12a12,12,0,0,1,0,24H140v36a20,20,0,0,0,20,20h16A12,12,0,0,1,188,208Z"
-            ]
-            []
-        , Svg.path
-            [ Svg.Attributes.fill "currentColor"
-            , Svg.Attributes.d "M188,208a12,12,0,0,1-12,12H160a43.86,43.86,0,0,1-32-13.85A43.86,43.86,0,0,1,96,220H80a12,12,0,0,1,0-24H96a20,20,0,0,0,20-20V140H104a12,12,0,0,1,0-24h12V80A20,20,0,0,0,96,60H80a12,12,0,0,1,0-24H96a43.86,43.86,0,0,1,32,13.85A43.86,43.86,0,0,1,160,36h16a12,12,0,0,1,0,24H160a20,20,0,0,0-20,20v36h12a12,12,0,0,1,0,24H140v36a20,20,0,0,0,20,20h16A12,12,0,0,1,188,208Z"
-            ]
-            []
-        ]
-
-
-{-| -}
-cursorSvg : Int -> Int -> Int -> Svg msg
-cursorSvg left top width =
-    Svg.svg
-        [ Svg.Attributes.width (String.fromInt width)
-        , Html.Attributes.style "left" (px left)
-        , Html.Attributes.style "top" (px top)
-        , Html.Attributes.style "position" "absolute"
-        , Svg.Attributes.viewBox "10 0 240 400"
-        , Html.Attributes.style "pointer-events" "none"
-        ]
-        [ Svg.path
-            [ Svg.Attributes.fill "none"
-            , Svg.Attributes.stroke "black"
-            , Svg.Attributes.strokeWidth "60"
-            , Svg.Attributes.d "M224.15,179.17l-46.83-46.82,37.93-13.51.76-.3a20,20,0,0,0-1.76-37.27L54.16,29A20,20,0,0,0,29,54.16L81.27,214.24A20,20,0,0,0,118.54,216c.11-.25.21-.5.3-.76l13.51-37.92,46.83,46.82a20,20,0,0,0,28.28,0l16.69-16.68A20,20,0,0,0,224.15,179.17Zm-30.83,25.17-48.48-48.48A20,20,0,0,0,130.7,150a20.66,20.66,0,0,0-3.74.35A20,20,0,0,0,112.35,162c-.11.25-.21.5-.3.76L100.4,195.5,54.29,54.29l141.21,46.1-32.71,11.66c-.26.09-.51.19-.76.3a20,20,0,0,0-6.17,32.48h0l48.49,48.48Z"
-            ]
-            []
-        , Svg.path
-            [ Svg.Attributes.fill "currentColor"
-            , Svg.Attributes.d "M224.15,179.17l-46.83-46.82,37.93-13.51.76-.3a20,20,0,0,0-1.76-37.27L54.16,29A20,20,0,0,0,29,54.16L81.27,214.24A20,20,0,0,0,118.54,216c.11-.25.21-.5.3-.76l13.51-37.92,46.83,46.82a20,20,0,0,0,28.28,0l16.69-16.68A20,20,0,0,0,224.15,179.17Zm-30.83,25.17-48.48-48.48A20,20,0,0,0,130.7,150a20.66,20.66,0,0,0-3.74.35A20,20,0,0,0,112.35,162c-.11.25-.21.5-.3.76L100.4,195.5,54.29,54.29l141.21,46.1-32.71,11.66c-.26.09-.51.19-.76.3a20,20,0,0,0-6.17,32.48h0l48.49,48.48Z"
-            ]
-            []
-        ]
-
-
-{-| Original SVG from <https://upload.wikimedia.org/wikipedia/commons/5/55/Magnifying_glass_icon.svg>
--}
-magnifyingGlassSvg : Int -> Int -> Svg msg
-magnifyingGlassSvg left top =
-    Svg.svg
-        [ Svg.Attributes.width (String.fromInt timelineColumnWidth)
-        , Html.Attributes.style "left" (px left)
-        , Html.Attributes.style "top" (px top)
-        , Html.Attributes.style "position" "absolute"
-        , Svg.Attributes.viewBox "-60 -60 600 700"
-        , Html.Attributes.style "pointer-events" "none"
-        ]
-        [ Svg.path
-            [ Svg.Attributes.fill "none"
-            , Svg.Attributes.stroke "black"
-            , Svg.Attributes.strokeWidth "200"
-            , Svg.Attributes.strokeLinecap "round"
-            , Svg.Attributes.d "m280,278a153,153 0 1,0-2,2l170,170m-91-117 110,110-26,26-110-110"
-            ]
-            []
-        , Svg.path
-            [ Svg.Attributes.fill "none"
-            , Svg.Attributes.stroke "currentColor"
-            , Svg.Attributes.strokeWidth "80"
-            , Svg.Attributes.strokeLinecap "round"
-            , Svg.Attributes.d "m280,278a153,153 0 1,0-2,2l170,170m-91-117 110,110-26,26-110-110"
-            ]
-            []
-        ]
-
-
-{-| -}
-xSvg : String -> Int -> Int -> Svg msg
-xSvg color left top =
-    Svg.svg
-        [ Svg.Attributes.width (String.fromInt timelineColumnWidth)
-        , Html.Attributes.style "left" (px left)
-        , Html.Attributes.style "top" (px top)
-        , Html.Attributes.style "position" "absolute"
-        , Svg.Attributes.viewBox "-70 10 300 300"
-        , Html.Attributes.style "pointer-events" "none"
-        ]
-        [ Svg.path
-            [ Svg.Attributes.stroke color
-            , Svg.Attributes.strokeWidth "30"
-            , Svg.Attributes.d "M208.49,191.51a12,12,0,0,1-17,17L128,145,64.49,208.49a12,12,0,0,1-17-17L111,128,47.51,64.49a12,12,0,0,1,17-17L128,111l63.51-63.52a12,12,0,0,1,17,17L145,128Z"
-            ]
-            []
-        ]
 
 
 {-| -}
@@ -9412,23 +10170,13 @@ getTimelines2 steps =
         |> Array.fromList
 
 
-timelineTypeToName : CurrentTimeline -> String
-timelineTypeToName timeline =
-    case timeline of
-        BackendTimeline ->
-            "backend"
-
-        FrontendTimeline clientId ->
-            Effect.Lamdera.clientIdToString clientId
-
-
 visibleStepIndex : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Int
 visibleStepIndex testView_ =
     if testView_.showEveryStep then
         case
             previousTimelineStep
                 False
-                testView_.showModel
+                False
                 (testView_.stepIndex + 1)
                 (currentTimeline testView_.timelineIndex testView_.precomputed.timelines)
                 testView_.steps
@@ -9446,174 +10194,324 @@ visibleStepIndex testView_ =
         testView_.stepIndex
 
 
-{-| -}
-testView :
-    ( Int, Int )
-    -> EndToEndTestHelper toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
-    -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
-    -> List (Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel))
-testView ( windowWidth, windowHeight ) instructions testView_ =
+testView : ( Int, Int ) -> List String -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> List (Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel))
+testView windowSize groups testView_ =
     let
         stepIndex : Int
         stepIndex =
             visibleStepIndex testView_
+
+        shownIndex : Int
+        shownIndex =
+            shownStepIndex testView_
     in
-    case Array.get stepIndex testView_.steps of
-        Just currentStep ->
+    case ( Array.get stepIndex testView_.steps, Array.get shownIndex testView_.steps ) of
+        ( Just currentStep, Just shownStep ) ->
             let
-                currentValidStep : Maybe ( Int, Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel )
-                currentValidStep =
-                    previousTimelineStep
-                        False
-                        True
-                        (stepIndex + 1)
-                        (currentTimeline testView_.timelineIndex testView_.precomputed.timelines)
-                        testView_.steps
-                        testView_.collapsedGroups
-                        testView_.precomputed
+                sizes : PanelSizes
+                sizes =
+                    panelSizes windowSize currentStep.testErrors testView_
             in
-            if testView_.showModel then
-                let
-                    overlayHeight : Int
-                    overlayHeight =
-                        testOverlayHeight testView_
-
-                    timelineName : String
-                    timelineName =
-                        case getAt testView_.timelineIndex testView_.timelineViewData of
-                            Just ( timelineType, _ ) ->
-                                timelineTypeToName timelineType
-
-                            Nothing ->
-                                "<missing>"
-                in
-                [ testOverlay windowWidth testView_ stepIndex currentStep
-                , Html.node
-                    "style"
-                    []
-                    [ Html.text ("body { background-color: " ++ darkColor ++ " }") ]
+            viewerContainer
+                [ toolbar groups currentStep testView_
                 , Html.div
-                    [ Html.Attributes.style "font-size" "14px"
-                    , Html.Attributes.style
-                        "padding"
-                        (case testView_.overlayPosition of
-                            Top ->
-                                px (overlayHeight + 4) ++ " 8px 4px 8px"
+                    [ Html.Attributes.classList [ ( "e2e-body", True ), ( "e2e-is-narrow", sizes.isNarrow ) ] ]
+                    [ if sizes.stepsWidth > 0 then
+                        stepsPanel sizes.stepsWidth stepIndex testView_
 
-                            Bottom ->
-                                "8px 8px " ++ px overlayHeight ++ " 8px"
-                        )
-                    , defaultFontColor
-                    , Html.Attributes.style "font-family" "arial"
-                    , Html.Attributes.style "white-space" "pre"
-                    , Html.Attributes.style "min-height" "100vh"
-                    ]
-                    [ case
-                        ( Maybe.andThen
-                            (\( a, _ ) -> Array.get a testView_.steps |> Maybe.map (Tuple.pair a))
-                            currentValidStep
-                        , Maybe.andThen
-                            (\a -> Array.get a testView_.steps |> Maybe.map (Tuple.pair a))
-                            testView_.diffWithIndex
-                        )
-                      of
-                        ( Just ( currentStepIndex2, currentStep2 ), Just ( previousStepIndex, previousStep ) ) ->
-                            let
-                                otherTimelineName : String
-                                otherTimelineName =
-                                    eventTypeToTimelineType previousStep.eventType |> timelineTypeToName
-                            in
+                      else
+                        Html.text ""
+                    , Html.main_
+                        [ class "e2e-main" ]
+                        [ currentStepView stepIndex currentStep testView_
+                        , if List.isEmpty currentStep.testErrors then
+                            Html.text ""
+
+                          else
                             Html.div
-                                []
-                                [ Html.div
-                                    [ Html.Attributes.style "font-size" "18px"
-                                    , Html.Attributes.style "padding-bottom" "8px"
-                                    ]
-                                    [ Html.text "Comparing "
-                                    , Html.span
-                                        [ Effect.TreeView.newColor ]
-                                        [ Html.text
-                                            (timelineName
-                                                ++ ", step "
-                                                ++ stepNumber testView_ currentStepIndex2
-                                            )
-                                        ]
-                                    , Html.text " with "
-                                    , Html.span
-                                        [ Effect.TreeView.oldColor ]
-                                        [ Html.text
-                                            (otherTimelineName
-                                                ++ ", step "
-                                                ++ stepNumber testView_ previousStepIndex
-                                            )
-                                        ]
-                                    ]
-                                , Html.Lazy.lazy3 modelDiffView testView_.collapsedFields currentStep2 previousStep
+                                [ class "e2e-error"
+                                , Html.Attributes.attribute "role" "alert"
+                                , Html.Attributes.style "height" (px sizes.errorHeight)
                                 ]
-
-                        ( Just ( currentStepIndex2, currentStep2 ), Nothing ) ->
-                            Html.div
-                                []
-                                [ Html.div
-                                    [ Html.Attributes.style "font-size" "18px"
-                                    , Html.Attributes.style "padding-bottom" "8px"
-                                    ]
-                                    [ "Viewing "
-                                        ++ timelineName
-                                        ++ ", step "
-                                        ++ stepNumber testView_ currentStepIndex2
-                                        ++ " (right click timeline to compare models)"
-                                        |> Html.text
-                                    ]
-                                , Html.Lazy.lazy2 modelView testView_.collapsedFields currentStep2
+                                [ Icon.view 16 Icon.Warning
+                                , Html.pre [] [ Html.text (errorsToString currentStep.testErrors) ]
                                 ]
+                        , clientsView sizes.stage shownStep (eventTypeToTimelineType (headline stepIndex currentStep testView_).eventType) testView_
+                        ]
+                    , if sizes.modelWidth > 0 then
+                        modelPanel sizes.modelWidth testView_
 
-                        _ ->
-                            centeredText "No model to show"
+                      else
+                        Html.text ""
                     ]
+                , if sizes.timelineHeight > 0 then
+                    timelineView (Tuple.first windowSize) sizes.timelineHeight stepIndex testView_
+
+                  else
+                    Html.text ""
                 ]
 
-            else if isShowingAllClients testView_ then
-                [ testOverlay windowWidth testView_ stepIndex currentStep
-                , allClientsView ( windowWidth, windowHeight ) stepIndex currentStep testView_
-                ]
+        _ ->
+            []
+
+
+type alias PanelSizes =
+    { isNarrow : Bool, stepsWidth : Int, modelWidth : Int, timelineHeight : Int, errorHeight : Int, stage : ( Int, Int ) }
+
+
+{-| The clients are scaled to fit the space that's left, so we need to know how much that is.
+-}
+panelSizes : ( Int, Int ) -> List TestError -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> PanelSizes
+panelSizes ( windowWidth, windowHeight ) errors testView_ =
+    let
+        barHeight : number
+        barHeight =
+            44
+
+        -- The toolbar, the current step and the error
+        above : Int -> Int
+        above errorHeight2 =
+            barHeight * 2 + errorHeight2
+    in
+    if windowWidth <= 760 then
+        let
+            errorHeight2 : Int
+            errorHeight2 =
+                errorHeight windowWidth errors
+        in
+        { isNarrow = True
+        , errorHeight = errorHeight2
+        , stepsWidth =
+            if testView_.showSteps && not testView_.showModel then
+                windowWidth
 
             else
-                testOverlay windowWidth testView_ stepIndex currentStep
-                    :: (case currentTimeline testView_.timelineIndex testView_.precomputed.timelines of
-                            FrontendTimeline clientId ->
-                                case Maybe.andThen (\( a, _ ) -> Array.get a testView_.steps) currentValidStep of
-                                    Just currentStep2 ->
-                                        case SeqDict.get clientId currentStep2.frontends of
-                                            Just frontend ->
-                                                let
-                                                    state : State toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
-                                                    state =
-                                                        getState instructions
-                                                in
-                                                state.frontendApp.view frontend.model |> .body |> List.map (Html.map (\_ -> NoOp))
+                0
+        , modelWidth =
+            if testView_.showModel then
+                windowWidth
 
-                                            Nothing ->
-                                                []
+            else
+                0
+        , timelineHeight = 0
+        , stage =
+            ( windowWidth
+            , if testView_.showSteps || testView_.showModel then
+                (windowHeight - above errorHeight2) * 11 // 20
 
-                                    Nothing ->
-                                        [ centeredText "Frontend not connected" ]
+              else
+                windowHeight - above errorHeight2
+            )
+        }
 
-                            BackendTimeline ->
-                                [ centeredText "There is no view to display for the backend" ]
-                       )
-                    ++ (if
-                            testView_.showEveryStep
-                                || (eventTypeToTimelineType currentStep.eventType == currentTimeline testView_.timelineIndex testView_.precomputed.timelines)
-                        then
-                            cursorView currentStep testView_
+    else
+        let
+            stepsWidth : Int
+            stepsWidth =
+                if testView_.showSteps then
+                    clamp 240 340 (windowWidth * 24 // 100)
 
-                        else
-                            []
-                       )
+                else
+                    0
 
-        Nothing ->
-            []
+            modelWidth : Int
+            modelWidth =
+                if testView_.showModel then
+                    clamp 260 560 (windowWidth * 30 // 100)
+
+                else
+                    0
+
+            timelineHeight2 : Int
+            timelineHeight2 =
+                if testView_.showTimeline then
+                    min (timelineHeight testView_.precomputed + 11) (windowHeight * 35 // 100)
+
+                else
+                    0
+
+            errorHeight2 : Int
+            errorHeight2 =
+                errorHeight (windowWidth - stepsWidth - modelWidth) errors
+        in
+        { isNarrow = False
+        , errorHeight = errorHeight2
+        , stepsWidth = stepsWidth
+        , modelWidth = modelWidth
+        , timelineHeight = timelineHeight2
+        , stage = ( windowWidth - stepsWidth - modelWidth, windowHeight - above errorHeight2 - timelineHeight2 )
+        }
+
+
+{-| An estimate that's never too small for short errors. Long ones scroll.
+-}
+errorHeight : Int -> List TestError -> Int
+errorHeight width errors =
+    let
+        lines : Int
+        lines =
+            errorsToString errors
+                |> String.lines
+                |> List.map (\line -> 1 + String.length line * 8 // max 1 (width - 70))
+                |> List.sum
+    in
+    if List.isEmpty errors then
+        0
+
+    else
+        clamp 1 8 lines * 18 + 24
+
+
+errorsToString : List TestError -> String
+errorsToString errors =
+    List.map testErrorToString errors |> String.join "\n\n"
+
+
+toolbar : List String -> Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+toolbar groups currentStep testView_ =
+    Html.header
+        [ class "e2e-bar" ]
+        [ Html.button
+            [ class "e2e-button e2e-home"
+            , Html.Attributes.title "Back to all tests (escape)"
+            , Html.Attributes.attribute "aria-label" "All tests"
+            , Html.Events.onClick PressedBackToOverview
+            ]
+            [ Icon.view 16 Icon.ArrowLeft, Html.span [] [ Html.text "All tests" ] ]
+        , Html.div
+            [ class "e2e-path" ]
+            (List.concatMap
+                (\name -> [ Html.span [ class "e2e-path-group" ] [ Html.text name ], Icon.view 12 Icon.ChevronRight ])
+                groups
+                ++ [ Html.h1 [ Html.Attributes.title testView_.testName ] [ Html.text testView_.testName ] ]
+            )
+        , elapsedTimeView currentStep testView_
+        , Html.div
+            [ class "e2e-toggles" ]
+            [ toolButton
+                { icon = Icon.Steps
+                , label = "Steps"
+                , title = "Show the list of steps (s)"
+                , isPressed = testView_.showSteps
+                , class = ""
+                , onPress = PressedTogglePanel StepsPanel
+                }
+            , toolButton
+                { icon = Icon.Timeline
+                , label = "Timeline"
+                , title = "Show the timeline (t)"
+                , isPressed = testView_.showTimeline
+                , class = "e2e-toggle-timeline"
+                , onPress = PressedTogglePanel TimelinePanel
+                }
+            , toolButton
+                { icon = Icon.Braces
+                , label = "Model"
+                , title = "Show the model (m)"
+                , isPressed = testView_.showModel
+                , class = ""
+                , onPress = PressedTogglePanel ModelPanel
+                }
+            ]
+        ]
+
+
+modelPanel : Int -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+modelPanel width testView_ =
+    let
+        selectedTimeline : CurrentTimeline
+        selectedTimeline =
+            currentTimeline testView_.timelineIndex testView_.precomputed.timelines
+
+        withIndex : Int -> Maybe ( Int, Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel )
+        withIndex index =
+            Array.get index testView_.steps |> Maybe.map (Tuple.pair index)
+
+        shownStep : Maybe ( Int, Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel )
+        shownStep =
+            currentStepIndex
+                testView_.timelineIndex
+                (shownStepIndex testView_)
+                testView_.collapsedGroups
+                testView_.steps
+                testView_.precomputed
+                |> Maybe.andThen withIndex
+
+        otherStep : Maybe ( Int, Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel )
+        otherStep =
+            compareWith testView_ |> Maybe.andThen withIndex
+    in
+    Html.aside
+        [ class "e2e-panel e2e-panel-model"
+        , Html.Attributes.attribute "aria-label" "Model"
+        , Html.Attributes.style "width" (px width)
+        ]
+        [ Html.div
+            [ class "e2e-panel-top" ]
+            (Array.toList testView_.precomputed.timelines
+                |> List.map
+                    (\timeline ->
+                        Html.button
+                            [ class "e2e-button"
+                            , Html.Attributes.attribute "aria-pressed" (boolToString (timeline == selectedTimeline))
+                            , Html.Events.onClick (PressedTimeline timeline)
+                            ]
+                            [ Html.text (timelineName testView_ timeline) ]
+                    )
+            )
+        , Html.div
+            [ class "e2e-panel-top" ]
+            [ Html.div
+                [ Html.Attributes.style "flex" "1" ]
+                (case ( testView_.diffWithIndex, otherStep ) of
+                    ( Just _, Just ( otherIndex, other ) ) ->
+                        [ Html.text "Compared with "
+                        , Html.span [ Effect.TreeView.oldColor ]
+                            [ Html.text
+                                (timelineName testView_ (eventTypeToTimelineType other.eventType)
+                                    ++ " at step "
+                                    ++ stepNumber testView_ otherIndex
+                                )
+                            ]
+                        ]
+
+                    ( Nothing, Just _ ) ->
+                        [ Html.span [ Effect.TreeView.newColor ] [ Html.text "Changes" ], Html.text " since the step before" ]
+
+                    _ ->
+                        [ Html.text
+                            (if testView_.showChanges then
+                                "Nothing changed here"
+
+                             else
+                                "The whole model"
+                            )
+                        ]
+                )
+            , if testView_.diffWithIndex /= Nothing then
+                Html.button [ class "e2e-button", Html.Events.onClick PressedStopComparing ] [ Html.text "Stop comparing" ]
+
+              else
+                Html.button
+                    [ class "e2e-button"
+                    , Html.Attributes.attribute "aria-pressed" (boolToString testView_.showChanges)
+                    , Html.Attributes.title "Right click a step on the timeline to compare with that one instead"
+                    , Html.Events.onClick (PressedShowChanges (not testView_.showChanges))
+                    ]
+                    [ Html.text "Mark changes" ]
+            ]
+        , case ( shownStep, otherStep ) of
+            ( Just ( _, step ), Just ( _, other ) ) ->
+                Html.div [ class "e2e-model" ] [ Html.Lazy.lazy3 modelDiffView testView_.collapsedFields step other ]
+
+            ( Just ( _, step ), Nothing ) ->
+                Html.div [ class "e2e-model" ] [ Html.Lazy.lazy2 modelView testView_.collapsedFields step ]
+
+            ( Nothing, _ ) ->
+                Html.div
+                    [ class "e2e-empty" ]
+                    [ Html.p [] [ Html.text (timelineName testView_ selectedTimeline ++ " hasn't started yet at this step.") ] ]
+        ]
 
 
 {-| Where the user pressed or moved, if that's what happened in this step.
@@ -9731,19 +10629,14 @@ cursorView currentStep testView_ =
                 UserWheelEvent _ ->
                     []
 
-                UserCustomEvent _ _ ->
+                UserCustomEvent _ _ _ ->
                     []
 
         _ ->
             []
 
 
-testOverlayHeight : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Int
-testOverlayHeight testView_ =
-    90 + (Array.length testView_.precomputed.timelines + 1) * timelineRowHeight + timelineViewYOffset
-
-
-{-| A single client, filling the whole window. Used in the iframes of allClientsView.
+{-| A single client, filling the whole window. Used in the iframes of clientsView.
 -}
 onlyClientView :
     ClientId
@@ -9788,7 +10681,7 @@ clientsInTest testView_ =
 
 isShowingAllClients : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Bool
 isShowingAllClients testView_ =
-    testView_.showAllClients && not testView_.showModel && List.length (clientsInTest testView_) > 1
+    testView_.showAllClients
 
 
 {-| The nearest step, on any timeline, that isn't inside a collapsed group.
@@ -9798,190 +10691,213 @@ neighbouringStep direction stepIndex testView_ =
     if stepIndex < 0 || stepIndex >= Array.length testView_.steps then
         Nothing
 
-    else if isEventHidden (collapsedRanges testView_.collapsedGroups testView_.precomputed) stepIndex then
+    else if
+        isEventHidden (collapsedRanges testView_.collapsedGroups testView_.precomputed) stepIndex
+            || (case Array.get stepIndex testView_.steps |> Maybe.map .eventType of
+                    Just (CollapsableGroupEnd _) ->
+                        True
+
+                    _ ->
+                        False
+               )
+    then
         neighbouringStep direction (stepIndex + direction) testView_
 
     else
         Just stepIndex
 
 
-{-| Every client side by side, each with a window of its own that's the size the test gave it, scaled down so they all fit.
+{-| The clients side by side, each with a window of its own that's the size the test gave it, scaled down so they all fit.
 -}
-allClientsView :
-    ( Int, Int )
-    -> Int
-    -> Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
-    -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
-    -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
-allClientsView ( windowWidth, windowHeight ) stepIndex currentStep testView_ =
+clientsView : ( Int, Int ) -> Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> CurrentTimeline -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+clientsView ( width, height ) shownStep activeTimeline testView_ =
     let
-        height : Int
-        height =
-            windowHeight - testOverlayHeight testView_
+        allClients : List ClientId
+        allClients =
+            clientsInTest testView_
 
-        clients : List { clientId : ClientId, connected : Bool, sessionId : String, width : Int, height : Int }
+        selectedTimeline : CurrentTimeline
+        selectedTimeline =
+            currentTimeline testView_.timelineIndex testView_.precomputed.timelines
+
+        clients : List { clientId : ClientId, connected : Bool, url : String, width : Int, height : Int }
         clients =
-            List.filterMap
-                (\clientId ->
-                    let
-                        toClient : Bool -> EventFrontend frontendModel -> { clientId : ClientId, connected : Bool, sessionId : String, width : Int, height : Int }
-                        toClient connected frontend =
-                            { clientId = clientId
-                            , connected = connected
-                            , sessionId = Effect.Lamdera.sessionIdToString frontend.sessionId
-                            , width = frontend.windowSize.width
-                            , height = frontend.windowSize.height
-                            }
-                    in
-                    case SeqDict.get clientId currentStep.frontends of
-                        Just frontend ->
-                            Just (toClient True frontend)
+            List.filter (\clientId -> testView_.showAllClients || FrontendTimeline clientId == selectedTimeline) allClients
+                |> List.filterMap
+                    (\clientId ->
+                        let
+                            toClient : Bool -> EventFrontend frontendModel -> { clientId : ClientId, connected : Bool, url : String, width : Int, height : Int }
+                            toClient connected frontend =
+                                { clientId = clientId
+                                , connected = connected
+                                , url = urlPath frontend.url
+                                , width = frontend.windowSize.width
+                                , height = frontend.windowSize.height
+                                }
+                        in
+                        case SeqDict.get clientId shownStep.frontends of
+                            Just frontend ->
+                                Just (toClient True frontend)
 
-                        Nothing ->
-                            -- Keep its place while it isn't connected, so the others don't move around
-                            Array.foldl
-                                (\step found ->
-                                    case found of
-                                        Just _ ->
-                                            found
+                            Nothing ->
+                                -- Keep its place while it isn't connected, so the others don't move around
+                                Array.foldl
+                                    (\step found ->
+                                        case found of
+                                            Just _ ->
+                                                found
 
-                                        Nothing ->
-                                            SeqDict.get clientId step.frontends
-                                )
-                                Nothing
-                                testView_.steps
-                                |> Maybe.map (toClient False)
-                )
-                (clientsInTest testView_)
+                                            Nothing ->
+                                                SeqDict.get clientId step.frontends
+                                    )
+                                    Nothing
+                                    testView_.steps
+                                    |> Maybe.map (toClient False)
+                    )
 
         layout : { scale : Float, positions : List { x : Float, y : Float } }
         layout =
-            clientsLayout ( windowWidth, height ) clients
-
-        activeTimeline : CurrentTimeline
-        activeTimeline =
-            eventTypeToTimelineType currentStep.eventType
+            clientsLayout ( width, height ) clients
     in
-    Html.Keyed.node
-        "div"
-        [ Html.Attributes.style "position" "fixed"
-        , Html.Attributes.style "left" "0"
-        , Html.Attributes.style "width" "100vw"
-        , Html.Attributes.style "height" (px height)
-        , case testView_.overlayPosition of
-            Top ->
-                Html.Attributes.style "bottom" "0"
-
-            Bottom ->
-                Html.Attributes.style "top" "0"
-        , Html.Attributes.style "background-color" "rgb(38,38,38)"
-        , Html.Attributes.style "font-family" "arial"
-        , Html.Attributes.style "font-size" "14px"
-        ]
-        (List.map2
-            (\client { x, y } ->
-                let
-                    name : String
-                    name =
-                        Effect.Lamdera.clientIdToString client.clientId
-
-                    isActive : Bool
-                    isActive =
-                        activeTimeline == FrontendTimeline client.clientId
-
-                    width : Float
-                    width =
-                        toFloat client.width * layout.scale
-                in
-                ( String.fromInt testView_.index ++ " " ++ name
-                , Html.button
-                    [ Html.Events.onClick (PressedShowOneClient (FrontendTimeline client.clientId))
-                    , Html.Attributes.title ("Show only " ++ name)
-                    , Html.Attributes.style "position" "absolute"
-                    , Html.Attributes.style "left" (String.fromFloat x ++ "px")
-                    , Html.Attributes.style "top" (String.fromFloat y ++ "px")
-                    , Html.Attributes.style "width" (String.fromFloat width ++ "px")
-                    , Html.Attributes.style "padding" "0"
-                    , Html.Attributes.style "border" "0"
-                    , Html.Attributes.style "background" "none"
-                    , Html.Attributes.style "font" "inherit"
-                    , Html.Attributes.style "text-align" "left"
-                    , Html.Attributes.style "cursor" "pointer"
-                    , Html.Attributes.style "color"
-                        (if isActive then
-                            "white"
+    if List.isEmpty clients then
+        Html.div
+            [ class "e2e-stage", Html.Attributes.style "height" (px height) ]
+            [ Html.div
+                [ class "e2e-empty" ]
+                [ Html.p
+                    []
+                    [ Html.text
+                        (if List.isEmpty allClients then
+                            "Nobody opens the app in this test."
 
                          else
-                            "rgb(190,190,190)"
+                            "The backend doesn't have a screen, but you can look at its model."
                         )
                     ]
-                    [ Html.div
-                        [ Html.Attributes.style "height" (px clientLabelHeight)
-                        , Html.Attributes.style "line-height" (px clientLabelHeight)
-                        , Html.Attributes.style "overflow" "hidden"
-                        , Html.Attributes.style "text-overflow" "ellipsis"
-                        , Html.Attributes.style "white-space" "nowrap"
+                , if testView_.showModel then
+                    Html.text ""
+
+                  else
+                    Html.button
+                        [ class "e2e-button"
+                        , Html.Attributes.attribute "aria-pressed" "true"
+                        , Html.Events.onClick (PressedTogglePanel ModelPanel)
                         ]
-                        [ Html.b [] [ Html.text client.sessionId ]
-                        , Html.text
-                            (if client.connected then
-                                " " ++ String.fromInt client.width ++ "×" ++ String.fromInt client.height
+                        [ Html.text "Show the model" ]
+                ]
+            ]
 
-                             else
-                                " not connected"
-                            )
-                        ]
-                    , Html.div
-                        [ Html.Attributes.style "position" "relative"
-                        , Html.Attributes.style "overflow" "hidden"
-                        , Html.Attributes.style "border-radius" "6px"
-                        , Html.Attributes.style "width" (String.fromFloat width ++ "px")
-                        , Html.Attributes.style "height" (String.fromFloat (toFloat client.height * layout.scale) ++ "px")
-                        , Html.Attributes.style "background-color"
-                            (if client.connected then
-                                "white"
-
-                             else
-                                "rgb(60,60,60)"
-                            )
-                        , Html.Attributes.style "box-shadow"
-                            (if isActive then
-                                "0 0 0 3px rgb(120,170,255)"
-
-                             else
-                                "none"
-                            )
-                        ]
-                        [ Html.iframe
-                            [ Html.Attributes.src
-                                (onlyClientToUrl { testIndex = testView_.index, clientId = client.clientId, stepIndex = stepIndex })
-                            , Html.Attributes.title name
-                            , Html.Attributes.tabindex -1
-                            , Html.Attributes.style "display" "block"
-                            , Html.Attributes.style "border" "0"
-                            , Html.Attributes.style "width" (px client.width)
-                            , Html.Attributes.style "height" (px client.height)
-                            , Html.Attributes.style "transform-origin" "0 0"
-                            , Html.Attributes.style "transform" ("scale(" ++ String.fromFloat layout.scale ++ ")")
-
-                            -- Clicks and key presses should reach the viewer instead
-                            , Html.Attributes.style "pointer-events" "none"
-                            , Html.Attributes.style "visibility"
-                                (if client.connected then
-                                    "visible"
-
-                                 else
-                                    "hidden"
-                                )
-                            ]
-                            []
-                        ]
-                    ]
+    else
+        Html.Keyed.node
+            "div"
+            [ class "e2e-stage", Html.Attributes.style "height" (px height) ]
+            (List.map2
+                (\client { x, y } ->
+                    ( String.fromInt testView_.index ++ " " ++ Effect.Lamdera.clientIdToString client.clientId
+                    , clientView
+                        layout.scale
+                        x
+                        y
+                        (List.length allClients > 1)
+                        (activeTimeline == FrontendTimeline client.clientId)
+                        client
+                        testView_
+                    )
                 )
+                clients
+                layout.positions
             )
-            clients
-            layout.positions
+
+
+clientView :
+    Float
+    -> Float
+    -> Float
+    -> Bool
+    -> Bool
+    -> { clientId : ClientId, connected : Bool, url : String, width : Int, height : Int }
+    -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+    -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+clientView scale x y hasOthers isActing client testView_ =
+    let
+        name : String
+        name =
+            timelineName testView_ (FrontendTimeline client.clientId)
+
+        width : Float
+        width =
+            toFloat client.width * scale
+
+        size : String
+        size =
+            String.fromInt client.width ++ "×" ++ String.fromInt client.height
+    in
+    (if hasOthers then
+        Html.button
+
+     else
+        Html.div
+    )
+        ([ Html.Attributes.classList
+            [ ( "e2e-client", True ), ( "e2e-is-acting", isActing ), ( "e2e-is-gone", not client.connected ) ]
+         , Html.Attributes.style "left" (String.fromFloat x ++ "px")
+         , Html.Attributes.style "top" (String.fromFloat y ++ "px")
+         , Html.Attributes.style "width" (String.fromFloat width ++ "px")
+         ]
+            ++ (if hasOthers then
+                    if testView_.showAllClients then
+                        [ Html.Events.onClick (PressedShowOneClient (FrontendTimeline client.clientId))
+                        , Html.Attributes.title ("Show only " ++ name ++ " (" ++ size ++ ")")
+                        ]
+
+                    else
+                        [ Html.Events.onClick PressedShowAllClients
+                        , Html.Attributes.title ("Show everyone (this is " ++ size ++ ")")
+                        ]
+
+                else
+                    [ Html.Attributes.title size ]
+               )
         )
+        [ Html.span
+            [ class "e2e-client-name" ]
+            [ Html.b [] [ Html.text name ]
+            , Html.span
+                []
+                [ Html.text
+                    (if client.connected then
+                        client.url
+
+                     else
+                        "Not connected"
+                    )
+                ]
+            ]
+        , Html.span
+            [ class "e2e-screen"
+            , Html.Attributes.style "width" (String.fromFloat width ++ "px")
+            , Html.Attributes.style "height" (String.fromFloat (toFloat client.height * scale) ++ "px")
+            ]
+            [ Html.iframe
+                [ Html.Attributes.src (onlyClientToUrl { testIndex = testView_.index, clientId = client.clientId, stepIndex = testView_.framesStartedAt })
+                , Html.Attributes.id (frameId client.clientId)
+                , Html.Events.on "load" (Json.Decode.succeed (FrameLoaded client.clientId))
+                , Html.Attributes.title (name ++ "'s screen")
+                , Html.Attributes.tabindex -1
+                , Html.Attributes.style "width" (px client.width)
+                , Html.Attributes.style "height" (px client.height)
+                , Html.Attributes.style "transform" ("scale(" ++ String.fromFloat scale ++ ")")
+                , Html.Attributes.style "visibility"
+                    (if client.connected then
+                        "visible"
+
+                     else
+                        "hidden"
+                    )
+                ]
+                []
+            ]
+        ]
 
 
 clientLabelHeight : number
@@ -10090,206 +11006,67 @@ drawCursor ( x, y ) =
         ]
 
 
-{-| -}
-centeredText : String -> Html msg
-centeredText text2 =
-    Html.div
-        [ Html.Attributes.style "position" "absolute"
-        , Html.Attributes.style "text-align" "center"
-        , Html.Attributes.style "top" "400px"
-        , Html.Attributes.style "font-size" "20px"
-        , Html.Attributes.style "font-family" "sans-serif"
-        , Html.Attributes.style "width" "100%"
-        , Html.Attributes.style "color" "rgb(40, 40, 40)"
-        ]
-        [ Html.text text2 ]
-
-
-{-| -}
-testOverlay :
-    Int
-    -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
-    -> Int
-    -> Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
-    -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
-testOverlay windowWidth testView_ stepIndex currentStep =
-    Html.div
-        [ Html.Attributes.style "font-family" "arial"
-        , Html.Attributes.style "font-size" "14px"
-        , defaultFontColor
-        , Html.Attributes.style "position" "fixed"
-        , darkBackground
-        , Html.Attributes.style "z-index" "9999"
-        , Html.Attributes.style "width" "100vw"
-        , case testView_.overlayPosition of
-            Top ->
-                Html.Attributes.style "top" "0"
-
-            Bottom ->
-                Html.Attributes.style "bottom" "0"
-        ]
-        [ Html.div
-            [ Html.Attributes.style "padding" "4px", Html.Attributes.style "display" "flex" ]
-            [ overlayButton PressedBackToOverview "Close Test"
-            , Html.div [ Html.Attributes.style "display" "inline-block", Html.Attributes.style "padding" "4px" ] []
-            , overlayButton PressedToggleOverlayPosition "Move"
-            , Html.div [ Html.Attributes.style "display" "inline-block", Html.Attributes.style "padding" "4px" ] []
-            , if testView_.showModel then
-                overlayButton PressedHideModel "Hide model"
-
-              else
-                overlayButton PressedShowModel "Show model"
-            , if testView_.showModel || List.length (clientsInTest testView_) < 2 then
-                Html.text ""
-
-              else
-                Html.div
-                    [ Html.Attributes.style "padding-left" "8px", Html.Attributes.style "display" "flex" ]
-                    [ if testView_.showAllClients then
-                        overlayButton
-                            (PressedShowOneClient (currentTimeline testView_.timelineIndex testView_.precomputed.timelines))
-                            "Show one client"
-
-                      else
-                        overlayButton PressedShowAllClients "Show all clients"
-                    ]
-            , Html.div
-                [ Html.Attributes.style "padding-left" "8px", Html.Attributes.style "display" "flex" ]
-                [ if testView_.showEveryStep then
-                    overlayButton (PressedShowEveryStep False) "Show main steps"
-
-                  else
-                    overlayButton (PressedShowEveryStep True) "Show every step"
-                ]
-            , Html.div
-                [ Html.Attributes.style "display" "inline-block", Html.Attributes.style "padding" "4px" ]
-                [ Html.text testView_.testName ]
-            , elapsedTimeView currentStep testView_
-            ]
-        , timelineView windowWidth stepIndex testView_
-        , currentStepText stepIndex currentStep testView_
-        , Html.b
-            [ Html.Attributes.style "color" errorColor
-            , Html.Attributes.style "padding" "4px"
-            , Html.Attributes.style "white-space" "pre-wrap"
-            ]
-            (List.map (\a -> testErrorToString a |> text) currentStep.testErrors)
-        ]
-
-
-elapsedTimeView :
-    Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
-    -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
-    -> Html msg
+elapsedTimeView : Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Html msg
 elapsedTimeView currentStep testView_ =
-    Html.div
-        [ Html.Attributes.style "display" "inline-block"
-        , Html.Attributes.style "padding" "4px"
-        , Html.Attributes.style "margin-left" "auto"
-        ]
-        [ case Array.get 0 testView_.steps of
-            Just startEvent ->
-                let
-                    elapsed : Int
-                    elapsed =
-                        Time.posixToMillis currentStep.time - Time.posixToMillis startEvent.time
+    case Array.get 0 testView_.steps of
+        Just startEvent ->
+            Html.span
+                [ class "e2e-clock"
+                , Html.Attributes.title ("Time since the test started, on " ++ dateToString startEvent.time ++ " UTC")
+                ]
+                [ Html.text (Effect.StepText.clock (Time.posixToMillis currentStep.time - Time.posixToMillis startEvent.time)) ]
 
-                    hours : Int
-                    hours =
-                        elapsed // (1000 * 60 * 60)
-
-                    elapsedMinusHours : Int
-                    elapsedMinusHours =
-                        elapsed - (1000 * 60 * 60 * hours)
-
-                    minutes : Int
-                    minutes =
-                        elapsedMinusHours // (1000 * 60)
-
-                    elapsedMinusMinutes : Int
-                    elapsedMinusMinutes =
-                        elapsedMinusHours - (1000 * 60 * minutes)
-
-                    seconds : Int
-                    seconds =
-                        elapsedMinusMinutes // 1000
-
-                    milliseconds : Int
-                    milliseconds =
-                        elapsedMinusMinutes - (1000 * seconds)
-
-                    startText =
-                        (case Time.toMonth Time.utc startEvent.time of
-                            Time.Jan ->
-                                "Jan"
-
-                            Time.Feb ->
-                                "Feb"
-
-                            Time.Mar ->
-                                "Mar"
-
-                            Time.Apr ->
-                                "Apr"
-
-                            Time.May ->
-                                "May"
-
-                            Time.Jun ->
-                                "Jun"
-
-                            Time.Jul ->
-                                "Jul"
-
-                            Time.Aug ->
-                                "Aug"
-
-                            Time.Sep ->
-                                "Sep"
-
-                            Time.Oct ->
-                                "Oct"
-
-                            Time.Nov ->
-                                "Nov"
-
-                            Time.Dec ->
-                                "Dec"
-                        )
-                            ++ " "
-                            ++ String.fromInt (Time.toDay Time.utc startEvent.time)
-                            ++ ", "
-                            ++ String.fromInt (Time.toYear Time.utc startEvent.time)
-                            ++ " "
-                            ++ String.padLeft 2 '0' (String.fromInt (Time.toHour Time.utc startEvent.time))
-                            ++ ":"
-                            ++ String.padLeft 2 '0' (String.fromInt (Time.toMinute Time.utc startEvent.time))
-
-                    --++ ":"
-                    --++ String.padLeft 2 '0' (String.fromInt (Time.toSecond Time.utc startEvent.time))
-                    --++ "."
-                    --++ String.padLeft 4 '0' (String.fromInt (Time.toMillis Time.utc startEvent.time))
-                in
-                Html.text
-                    (startText
-                        ++ " + "
-                        ++ String.fromInt hours
-                        ++ ":"
-                        ++ String.padLeft 2 '0' (String.fromInt minutes)
-                        ++ ":"
-                        ++ String.padLeft 2 '0' (String.fromInt seconds)
-                        ++ "."
-                        ++ String.padLeft 4 '0' (String.fromInt milliseconds)
-                    )
-
-            Nothing ->
-                Html.text ""
-        ]
+        Nothing ->
+            Html.text ""
 
 
-errorColor : String
-errorColor =
-    "rgb(250, 100, 110)"
+dateToString : Time.Posix -> String
+dateToString time =
+    (case Time.toMonth Time.utc time of
+        Time.Jan ->
+            "Jan"
+
+        Time.Feb ->
+            "Feb"
+
+        Time.Mar ->
+            "Mar"
+
+        Time.Apr ->
+            "Apr"
+
+        Time.May ->
+            "May"
+
+        Time.Jun ->
+            "Jun"
+
+        Time.Jul ->
+            "Jul"
+
+        Time.Aug ->
+            "Aug"
+
+        Time.Sep ->
+            "Sep"
+
+        Time.Oct ->
+            "Oct"
+
+        Time.Nov ->
+            "Nov"
+
+        Time.Dec ->
+            "Dec"
+    )
+        ++ " "
+        ++ String.fromInt (Time.toDay Time.utc time)
+        ++ ", "
+        ++ String.fromInt (Time.toYear Time.utc time)
+        ++ " "
+        ++ String.padLeft 2 '0' (String.fromInt (Time.toHour Time.utc time))
+        ++ ":"
+        ++ String.padLeft 2 '0' (String.fromInt (Time.toMinute Time.utc time))
 
 
 {-| -}
@@ -10484,7 +11261,7 @@ viewerSubscriptions :
     -> Sub (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
 viewerSubscriptions _ =
     Sub.batch
-        [ Browser.Events.onKeyDown decodeArrows
+        [ Browser.Events.onKeyDown (Json.Decode.oneOf [ decodeArrows, decodeShortcuts ])
         , Browser.Events.onResize GotWindowSize
         ]
 
@@ -10510,6 +11287,29 @@ decodeArrows =
                 else
                     Json.Decode.fail ""
             )
+
+
+decodeShortcuts : Json.Decode.Decoder (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+decodeShortcuts =
+    Json.Decode.map4
+        (\key ctrl meta alt ->
+            if ctrl || meta || alt then
+                Json.Decode.fail ""
+
+            else if key == "Escape" then
+                Json.Decode.succeed PressedEscape
+
+            else if List.member key [ "s", "t", "m", "e", "b" ] then
+                Json.Decode.succeed (PressedShortcut key)
+
+            else
+                Json.Decode.fail ""
+        )
+        (Json.Decode.field "key" Json.Decode.string)
+        (Json.Decode.field "ctrlKey" Json.Decode.bool)
+        (Json.Decode.field "metaKey" Json.Decode.bool)
+        (Json.Decode.field "altKey" Json.Decode.bool)
+        |> Json.Decode.andThen identity
 
 
 {-| -}

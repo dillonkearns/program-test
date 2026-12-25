@@ -109,17 +109,17 @@ htmlText text =
 
 numberText : Float -> Html msg
 numberText number =
-    htmlEl [ fontColor (rgb 0.7 0.4 0.5) ] (htmlText (String.fromFloat number))
+    htmlEl [ fontColor (rgb 0.95 0.65 0.75) ] (htmlText (String.fromFloat number))
 
 
 stringText : String -> Html msg
 stringText text =
-    htmlEl [ fontColor (rgb 0.3 0.6 0.3) ] (htmlText ("\"" ++ text ++ "\""))
+    htmlEl [ fontColor (rgb 0.65 0.91 0.74) ] (htmlText ("\"" ++ text ++ "\""))
 
 
 charText : Char -> Html msg
 charText char =
-    htmlEl [ fontColor (rgb 0.3 0.5 0.3) ] (htmlText ("'" ++ String.fromChar char ++ "'"))
+    htmlEl [ fontColor (rgb 0.65 0.91 0.74) ] (htmlText ("'" ++ String.fromChar char ++ "'"))
 
 
 heightFill : Attribute msg
@@ -154,7 +154,7 @@ centerY =
 
 emptyDict : Html msg
 emptyDict =
-    htmlEl [ fontColor (rgb 0.5 0.5 0.5) ] (htmlText "<empty dict>")
+    htmlEl [ fontColor (rgb 0.65 0.69 0.75) ] (htmlText "<empty dict>")
 
 
 collapsedValueDiff : ElmValue -> ElmValue -> Html msg
@@ -169,7 +169,7 @@ collapsedValueDiff oldValue newValue =
 collapsedValue : ElmValue -> Html msg
 collapsedValue value =
     htmlEl
-        [ fontColor (rgb 0.5 0.5 0.5) ]
+        [ fontColor (rgb 0.65 0.69 0.75) ]
         (htmlText
             (case value of
                 Plain _ ->
@@ -214,7 +214,7 @@ items count =
 
 variantText : String -> Html msg
 variantText variant =
-    htmlEl [ fontColor (rgb 0.5 0.4 0.9) ] (htmlText variant)
+    htmlEl [ fontColor (rgb 0.74 0.71 1) ] (htmlText variant)
 
 
 plainValueToString : DebugParser.PlainValue -> Html msg
@@ -477,7 +477,11 @@ treeViewDiff msgConfig depth currentPath collapsedFields oldValue value =
                                         , treeViewDiff msgConfig (depth + 1) nextPath collapsedFields oldElmValue elmValue
                                         ]
 
-                                else if isCollapsed depth elmValue nextPath collapsedFields then
+                                else if
+                                    -- Open the way to what changed
+                                    ((oldElmValue == elmValue) || SeqDict.member nextPath collapsedFields)
+                                        && isCollapsed depth elmValue nextPath collapsedFields
+                                then
                                     htmlRow []
                                         [ inputButton
                                             [ alignTop ]
@@ -645,7 +649,11 @@ isCollapsed depth elmValue nextPath collapsedFields =
             False
 
         Nothing ->
-            if depth > 5 then
+            if depth == 0 then
+                -- The model itself
+                False
+
+            else if depth > 5 then
                 True
 
             else
@@ -850,8 +858,8 @@ dictKey msgConfig depth currentPath collapsedFields elmValue =
                 , htmlEl
                     [ widthEach { left = 2, right = 0, top = 0, bottom = 0 }
                     , heightFill
-                    , borderColor (rgb 0.5 0.5 0.5)
-                    , fontColor (rgb 0.5 0.5 0.5)
+                    , borderColor (rgb 0.65 0.69 0.75)
+                    , fontColor (rgb 0.65 0.69 0.75)
                     ]
                     (htmlEl centerY (htmlText "(key)"))
                 ]
