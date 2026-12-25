@@ -747,6 +747,11 @@ checkView clientId delay query =
                     (\state ->
                         case SeqDict.get clientId state.frontends of
                             Just frontend ->
+                                let
+                                    checkType : CheckType
+                                    checkType =
+                                        CheckFrontendView clientId (\() -> describeQuery query)
+                                in
                                 case
                                     state.frontendApp.view frontend.model
                                         |> .body
@@ -757,7 +762,7 @@ checkView clientId delay query =
                                 of
                                     Just { description } ->
                                         addEvent
-                                            (CheckStateEvent { checkType = CheckFrontendView clientId })
+                                            (CheckStateEvent { checkType = checkType })
                                             ((case String.split "▼ " description |> List.reverse |> List.head of
                                                 Just error ->
                                                     "The following view check failed: " ++ error
@@ -772,17 +777,48 @@ checkView clientId delay query =
 
                                     Nothing ->
                                         addEvent
-                                            (CheckStateEvent { checkType = CheckFrontendView clientId })
+                                            (CheckStateEvent { checkType = checkType })
                                             Nothing
                                             state
 
                             Nothing ->
                                 addEvent
-                                    (CheckStateEvent { checkType = CheckFrontendView clientId })
+                                    (CheckStateEvent { checkType = CheckFrontendView clientId (\() -> describeQuery query) })
                                     (Just (ClientIdNotFound clientId))
                                     state
                     )
         )
+
+
+{-| What a view check is looking for. A query can't be inspected, but it does say what's missing when it fails, so we run it on an empty page.
+
+Queries that pass on an empty page (`Query.hasNot` for example) can't be described this way.
+
+-}
+describeQuery : (Test.Html.Query.Single frontendMsg -> Expectation) -> Maybe String
+describeQuery query =
+    Html.div [] []
+        |> Test.Html.Query.fromHtml
+        |> query
+        |> Test.Runner.getFailureReason
+        |> Maybe.andThen
+            (\{ description } ->
+                case String.split "✗ " description |> List.drop 1 |> List.reverse |> List.head of
+                    Just reason ->
+                        if String.startsWith "Query." reason then
+                            -- It got stuck looking for the element to check, so say which element that is
+                            String.split "▼ Query." description
+                                |> List.reverse
+                                |> List.head
+                                |> Maybe.andThen (String.lines >> List.head)
+
+                        else
+                            Just reason
+
+                    Nothing ->
+                        Nothing
+            )
+        |> Maybe.map (String.words >> List.filter ((/=) "") >> String.join " ")
 
 
 {-| -}
@@ -1014,6 +1050,7 @@ type alias Timeline frontendModel backendModel =
   - `by` is the client it happened to, or `Nothing` if it happened on the backend
   - `groups` are the names of the `collapsableGroup`s the step is in, outermost first
   - `errors` are the checks that failed in this step
+  - `isMain` is true for the steps you'd mention if you were to retell the test: what the test did, what changed by itself when time passed, and what failed. Everything else, such as the messages sent as a result, follows from the main step before it.
 
 -}
 type alias TimelineStep frontendModel backendModel =
@@ -1024,6 +1061,7 @@ type alias TimelineStep frontendModel backendModel =
     , frontends : List (TimelineFrontend frontendModel)
     , backend : backendModel
     , errors : List String
+    , isMain : Bool
     }
 
 
@@ -1068,34 +1106,44 @@ toTimelineHelper path endToEndTest =
                 state : State toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
                 state =
                     instructionsToState instructions
+
+                mainSteps : Set Int
+                mainSteps =
+                    mainStepIndexes state.history |> Set.fromList
             in
             [ { name = path ++ state.testName
               , steps =
                     Array.foldl
-                        (\event ( openGroups, steps ) ->
+                        (\event ( index, openGroups, steps ) ->
+                            let
+                                step : List String -> TimelineStep frontendModel backendModel
+                                step groups =
+                                    eventToTimelineStep (Set.member index mainSteps) groups event
+                            in
                             case event.eventType of
                                 CollapsableGroupStart name ->
-                                    ( name :: openGroups, eventToTimelineStep (name :: openGroups) event :: steps )
+                                    ( index + 1, name :: openGroups, step (name :: openGroups) :: steps )
 
                                 CollapsableGroupEnd _ ->
-                                    ( List.drop 1 openGroups, eventToTimelineStep openGroups event :: steps )
+                                    ( index + 1, List.drop 1 openGroups, step openGroups :: steps )
 
                                 _ ->
-                                    ( openGroups, eventToTimelineStep openGroups event :: steps )
+                                    ( index + 1, openGroups, step openGroups :: steps )
                         )
-                        ( [], [] )
+                        ( 0, [], [] )
                         state.history
-                        |> Tuple.second
+                        |> (\( _, _, steps ) -> steps)
                         |> List.reverse
               }
             ]
 
 
 eventToTimelineStep :
-    List String
+    Bool
+    -> List String
     -> Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
     -> TimelineStep frontendModel backendModel
-eventToTimelineStep openGroups event =
+eventToTimelineStep isMain openGroups event =
     { label = eventLabel event.eventType
     , by =
         case eventTypeToTimelineType event.eventType of
@@ -1119,7 +1167,169 @@ eventToTimelineStep openGroups event =
                 )
     , backend = event.backend
     , errors = List.map testErrorToString event.testErrors
+    , isMain = isMain
     }
+
+
+{-| Which steps are worth stopping at. In order:
+
+  - The first step, clients connecting, and everything the test itself did
+  - Timers that made something happen: the backend changed, or a client sent it a message
+  - Anything that failed
+
+Two kinds of repetition are left out: typing or moving the pointer over the same element again keeps only the last one, and checks that directly follow another check are part of the first one.
+
+-}
+mainStepIndexes : Array (Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel) -> List Int
+mainStepIndexes steps =
+    Array.foldl
+        (\event state ->
+            let
+                add : List ( Int, Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel ) -> List ( Int, Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel )
+                add list =
+                    ( state.index, event ) :: list
+
+                previousMain : Maybe (Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+                previousMain =
+                    List.head state.main |> Maybe.map Tuple.second
+
+                isSoonAfter : Time.Posix -> Bool
+                isSoonAfter time =
+                    Time.posixToMillis event.time - Time.posixToMillis time <= 1000
+            in
+            { index = state.index + 1
+            , backend = Just event.backend
+            , lastCheck =
+                case event.eventType of
+                    CheckStateEvent _ ->
+                        event.time
+
+                    _ ->
+                        state.lastCheck
+            , main =
+                if not (List.isEmpty event.testErrors) || state.index == 0 then
+                    add state.main
+
+                else
+                    case ( event.eventType, previousMain ) of
+                        ( CheckStateEvent _, Just previous ) ->
+                            case previous.eventType of
+                                CheckStateEvent _ ->
+                                    if List.isEmpty previous.testErrors && isSoonAfter state.lastCheck then
+                                        state.main
+
+                                    else
+                                        add state.main
+
+                                _ ->
+                                    add state.main
+
+                        ( UserInputEvent input2, Just previous ) ->
+                            case previous.eventType of
+                                UserInputEvent previousInput ->
+                                    if List.isEmpty previous.testErrors && isRepeatedInput previousInput input2 then
+                                        List.drop 1 state.main |> add
+
+                                    else
+                                        add state.main
+
+                                _ ->
+                                    add state.main
+
+                        ( BackendUpdateEvent _ _, _ ) ->
+                            if
+                                event.isFromTimer
+                                    && (state.backend /= Just event.backend)
+                                    && not
+                                        (case previousMain of
+                                            Just previous ->
+                                                previous.isFromTimer && isSoonAfter previous.time
+
+                                            Nothing ->
+                                                False
+                                        )
+                            then
+                                add state.main
+
+                            else
+                                state.main
+
+                        ( FrontendUpdateEvent clientId _ cmds, _ ) ->
+                            if
+                                event.isFromTimer
+                                    && hasToBackendCmds cmds
+                                    && not
+                                        (case previousMain of
+                                            Just previous ->
+                                                previous.isFromTimer && (eventTypeToTimelineType previous.eventType == FrontendTimeline clientId)
+
+                                            Nothing ->
+                                                False
+                                        )
+                            then
+                                add state.main
+
+                            else
+                                state.main
+
+                        ( FrontendInitEvent _, _ ) ->
+                            add state.main
+
+                        _ ->
+                            if isSkippable event.eventType then
+                                add state.main
+
+                            else
+                                state.main
+            }
+        )
+        { index = 0, main = [], lastCheck = Time.millisToPosix 0, backend = Nothing }
+        steps
+        |> .main
+        |> List.map Tuple.first
+        |> List.reverse
+
+
+{-| Typing more into the same input, or moving over the same element.
+-}
+isRepeatedInput : { clientId : ClientId, inputType : UserInputType } -> { clientId : ClientId, inputType : UserInputType } -> Bool
+isRepeatedInput previous next =
+    (previous.clientId == next.clientId)
+        && (case ( previous.inputType, next.inputType ) of
+                ( UserInputsText a _, UserInputsText b _ ) ->
+                    a == b
+
+                ( UserPointerMoveEvent a _, UserPointerMoveEvent b _ ) ->
+                    a == b
+
+                ( UserMouseMoveEvent a _, UserMouseMoveEvent b _ ) ->
+                    a == b
+
+                ( UserTouchMoveEvent a _, UserTouchMoveEvent b _ ) ->
+                    a == b
+
+                ( UserWheelEvent a, UserWheelEvent b ) ->
+                    a == b
+
+                _ ->
+                    False
+           )
+
+
+{-| Everything between two main steps folds into the first of them, the same way a collapsed group folds into its start.
+-}
+mainStepRanges : Array (Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel) -> List CollapsableRange
+mainStepRanges steps =
+    let
+        indexes : List Int
+        indexes =
+            mainStepIndexes steps
+    in
+    List.map2
+        (\from next -> { name = "", startIndex = from, endIndex = next - 1 })
+        indexes
+        (List.drop 1 indexes ++ [ Array.length steps ])
+        |> List.filter (\range -> range.startIndex < range.endIndex)
 
 
 {-| -}
@@ -2262,6 +2472,7 @@ type alias Event toBackend frontendMsg frontendModel toFrontend backendMsg backe
     , backend : backendModel
     , testErrors : List TestError
     , cachedElmValue : Maybe { diff : ElmValue, noDiff : ElmValue }
+    , isFromTimer : Bool
     }
 
 
@@ -2346,7 +2557,7 @@ type UserInputType
 
 {-| -}
 type CheckType
-    = CheckFrontendView ClientId
+    = CheckFrontendView ClientId (() -> Maybe String)
     | CheckFrontendState ClientId
     | CheckState
     | CheckBackend
@@ -2575,6 +2786,7 @@ addEvent eventType maybeError state =
                 , backend = state.model
                 , testErrors = maybeToList maybeError
                 , cachedElmValue = Nothing
+                , isFromTimer = False
                 }
                 state.history
         , testErrors = state.testErrors ++ maybeToList maybeError
@@ -3756,6 +3968,15 @@ hasPendingEffects state =
         || List.any (\a -> hasEffectsHelper a.pendingEffects) (SeqDict.values state.frontends)
 
 
+{-| Remember that the latest event was caused by a timer (or animation frame) rather than by something else that happened in the test.
+-}
+markAsFromTimer :
+    State toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+    -> State toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+markAsFromTimer state =
+    { state | history = updateAt (Array.length state.history - 1) (\event -> { event | isFromTimer = True }) state.history }
+
+
 {-| -}
 simulateStep :
     Duration
@@ -3790,7 +4011,7 @@ simulateStep timeLeft state =
                                 getTriggersTimerMsgs state.backendApp.subscriptions state nextTimerEnd.endTime
                         in
                         List.foldl
-                            (handleBackendUpdate nextTimerEnd.endTime)
+                            (\msg state4 -> handleBackendUpdate nextTimerEnd.endTime msg state4 |> markAsFromTimer)
                             { state | timers = List.foldl SeqDict.remove state.timers completedDurations }
                             triggeredMsgs
 
@@ -3802,7 +4023,7 @@ simulateStep timeLeft state =
                                         getTriggersTimerMsgs state4.frontendApp.subscriptions frontend nextTimerEnd.endTime
                                 in
                                 List.foldl
-                                    (handleFrontendUpdate clientId nextTimerEnd.endTime)
+                                    (\msg state5 -> handleFrontendUpdate clientId nextTimerEnd.endTime msg state5 |> markAsFromTimer)
                                     { state4
                                         | frontends =
                                             SeqDict.insert
@@ -5248,6 +5469,7 @@ type alias TestView toBackend frontendMsg frontendModel toFrontend backendMsg ba
     , overlayPosition : OverlayPosition
     , showModel : Bool
     , showAllClients : Bool
+    , showEveryStep : Bool
     , collapsedFields : SeqDict (List PathNode) CollapsedField
     , -- Values are the start index for each collapsable group
       collapsedGroups : SeqSet Int
@@ -5256,11 +5478,12 @@ type alias TestView toBackend frontendMsg frontendModel toFrontend backendMsg ba
     }
 
 
-{-| Data that doesn't change once a test is loaded
+{-| Data that doesn't change once a test is loaded, except that `foldedRanges` is empty while every step is shown
 -}
 type alias TestViewPrecomputed =
     { collapsableGroupRanges : List CollapsableRange
     , timelines : Array CurrentTimeline
+    , foldedRanges : List CollapsableRange
     }
 
 
@@ -5288,6 +5511,7 @@ type Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
     | PressedHideModel
     | PressedShowAllClients
     | PressedShowOneClient CurrentTimeline
+    | PressedShowEveryStep Bool
     | PressedExpandField (List PathNode)
     | PressedCollapseField (List PathNode)
     | PressedArrowKey ArrowKey
@@ -5368,7 +5592,7 @@ updateTimelineViewData :
 updateTimelineViewData test =
     let
         collapsedRanges2 =
-            collapsedRanges test.collapsedGroups test.precomputed.collapsableGroupRanges
+            collapsedRanges test.collapsedGroups test.precomputed
     in
     { test
         | timelineViewData =
@@ -5390,13 +5614,14 @@ viewTest :
     -> List { name : String, isCollapsed : Bool }
     -> Bool
     -> Bool
+    -> Bool
     -> Maybe Int
     -> Model toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
     ->
         ( Model toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
         , Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
         )
-viewTest test index stepIndex timelineIndex position expandedCollapsableGroups2 showModel showAllClients diffWithIndex (Model model) =
+viewTest test index stepIndex timelineIndex position expandedCollapsableGroups2 showModel showAllClients showEveryStep diffWithIndex (Model model) =
     let
         state : State toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
         state =
@@ -5406,9 +5631,17 @@ viewTest test index stepIndex timelineIndex position expandedCollapsableGroups2 
         timelines =
             getTimelines2 state.history
 
+        foldedRanges : List CollapsableRange
+        foldedRanges =
+            if showEveryStep then
+                []
+
+            else
+                mainStepRanges state.history
+
         stepIndex2 : Int
         stepIndex2 =
-            clamp 0 (Array.length state.history - 1) stepIndex
+            clamp 0 (Array.length state.history - 1) stepIndex |> foldedInto foldedRanges
 
         collapsableGroupRanges : List CollapsableRange
         collapsableGroupRanges =
@@ -5461,6 +5694,7 @@ viewTest test index stepIndex timelineIndex position expandedCollapsableGroups2 
             , precomputed =
                 { timelines = timelines
                 , collapsableGroupRanges = collapsableGroupRanges
+                , foldedRanges = foldedRanges
                 }
             , timelineIndex = clamp 0 (Array.length timelines - 1) timelineIndex
             , stepIndex = stepIndex2
@@ -5468,6 +5702,7 @@ viewTest test index stepIndex timelineIndex position expandedCollapsableGroups2 
             , overlayPosition = position
             , showModel = showModel
             , showAllClients = showAllClients
+            , showEveryStep = showEveryStep
             , collapsedGroups =
                 List.foldl
                     (\range ( expanded, set ) ->
@@ -5506,7 +5741,7 @@ viewTest test index stepIndex timelineIndex position expandedCollapsableGroups2 
                         stepIndex3 : Int
                         stepIndex3 =
                             adjustColumnIndex
-                                (collapsedRanges currentTest.collapsedGroups currentTest.precomputed.collapsableGroupRanges)
+                                (collapsedRanges currentTest.collapsedGroups currentTest.precomputed)
                                 stepIndex2
                     in
                     Browser.Dom.setViewportOf
@@ -5573,7 +5808,7 @@ update config msg (Model model) =
                         Just test ->
                             let
                                 ( model2, cmds ) =
-                                    viewTest test index 0 0 Bottom [] False True Nothing (Model model)
+                                    viewTest test index 0 0 Bottom [] False True False Nothing (Model model)
                             in
                             ( model2
                             , Cmd.batch
@@ -5585,6 +5820,7 @@ update config msg (Model model) =
                                     , collapsableGroups = []
                                     , showModel = False
                                     , showAllClients = True
+                                    , showEveryStep = False
                                     , diffWithIndex = Nothing
                                     }
                                 , cmds
@@ -5626,7 +5862,7 @@ update config msg (Model model) =
                         Just { testIndex, stepIndex } ->
                             case getAt testIndex (flattenEndToEndTestGroup tests) of
                                 Just test ->
-                                    viewTest test testIndex stepIndex 0 Bottom [] False False Nothing (Model { model | tests = Just (Ok tests) })
+                                    viewTest test testIndex stepIndex 0 Bottom [] False False True Nothing (Model { model | tests = Just (Ok tests) })
 
                                 Nothing ->
                                     ( Model { model | tests = Just (Ok tests) }, Cmd.none )
@@ -5658,6 +5894,7 @@ update config msg (Model model) =
                                                             localStorage.collapsableGroups
                                                             localStorage.showModel
                                                             localStorage.showAllClients
+                                                            localStorage.showEveryStep
                                                             localStorage.diffWithIndex
                                                             (Model model)
                                                             |> Just
@@ -5744,6 +5981,32 @@ update config msg (Model model) =
                 )
                 (Model model)
 
+        PressedShowEveryStep showEveryStep ->
+            updateCurrentTest
+                (\currentTest ->
+                    let
+                        precomputed : TestViewPrecomputed
+                        precomputed =
+                            currentTest.precomputed
+
+                        foldedRanges : List CollapsableRange
+                        foldedRanges =
+                            if showEveryStep then
+                                []
+
+                            else
+                                mainStepRanges currentTest.steps
+                    in
+                    { currentTest
+                        | showEveryStep = showEveryStep
+                        , diffWithIndex = Nothing
+                        , precomputed = { precomputed | foldedRanges = foldedRanges }
+                    }
+                        |> updateTimelineViewData
+                        |> stepTo True (foldedInto foldedRanges currentTest.stepIndex)
+                )
+                (Model model)
+
         PressedShowOneClient timeline ->
             updateCurrentTest
                 (\currentTest ->
@@ -5802,7 +6065,7 @@ update config msg (Model model) =
                     case arrowKey of
                         ArrowRight ->
                             case
-                                if isShowingAllClients currentTest then
+                                if isShowingAllClients currentTest || not currentTest.showEveryStep then
                                     neighbouringStep 1 (visibleStepIndex currentTest + 1) currentTest
 
                                 else
@@ -5821,7 +6084,7 @@ update config msg (Model model) =
 
                         ArrowLeft ->
                             case
-                                if isShowingAllClients currentTest then
+                                if isShowingAllClients currentTest || not currentTest.showEveryStep then
                                     neighbouringStep -1 (visibleStepIndex currentTest - 1) currentTest
 
                                 else
@@ -5832,7 +6095,7 @@ update config msg (Model model) =
                                         (currentTimeline currentTest.timelineIndex currentTest.precomputed.timelines)
                                         currentTest.steps
                                         currentTest.collapsedGroups
-                                        currentTest.precomputed.collapsableGroupRanges
+                                        currentTest.precomputed
                                         |> Maybe.map Tuple.first
                             of
                                 Just previousIndex ->
@@ -5901,7 +6164,7 @@ update config msg (Model model) =
                     let
                         collapsedRanges2 : List CollapsableRange
                         collapsedRanges2 =
-                            collapsedRanges test.collapsedGroups test.precomputed.collapsableGroupRanges
+                            collapsedRanges test.collapsedGroups test.precomputed
                                 |> List.sortBy .startIndex
 
                         stepIndex : Int
@@ -5959,7 +6222,7 @@ update config msg (Model model) =
                                                     BackendTimeline
                                                     test.steps
                                                     test.collapsedGroups
-                                                    test.precomputed.collapsableGroupRanges
+                                                    test.precomputed
                                             of
                                                 Just ( stepIndex2, _ ) ->
                                                     Just stepIndex2
@@ -6109,6 +6372,7 @@ type alias LocalStorage =
     , collapsableGroups : List { name : String, isCollapsed : Bool }
     , showModel : Bool
     , showAllClients : Bool
+    , showEveryStep : Bool
     , diffWithIndex : Maybe Int
     }
 
@@ -6141,6 +6405,7 @@ encodeLocalStorage localStorage =
           )
         , ( "showModel", Json.Encode.bool localStorage.showModel )
         , ( "showAllClients", Json.Encode.bool localStorage.showAllClients )
+        , ( "showEveryStep", Json.Encode.bool localStorage.showEveryStep )
         , ( "diffWithIndex"
           , case localStorage.diffWithIndex of
                 Just index ->
@@ -6154,14 +6419,29 @@ encodeLocalStorage localStorage =
 
 localStorageDecoder : Json.Decode.Decoder LocalStorage
 localStorageDecoder =
-    Json.Decode.map8 LocalStorage
+    Json.Decode.map8
+        (\testName stepIndex timelineIndex position collapsableGroups showModel ( showAllClients, showEveryStep ) diffWithIndex ->
+            { testName = testName
+            , stepIndex = stepIndex
+            , timelineIndex = timelineIndex
+            , position = position
+            , collapsableGroups = collapsableGroups
+            , showModel = showModel
+            , showAllClients = showAllClients
+            , showEveryStep = showEveryStep
+            , diffWithIndex = diffWithIndex
+            }
+        )
         (Json.Decode.field "testName" Json.Decode.string)
         (Json.Decode.field "stepIndex" Json.Decode.int)
         (Json.Decode.field "timelineIndex" Json.Decode.int)
         (Json.Decode.field "position" overlayPositionDecoder)
         (Json.Decode.field "collapsableGroups" (Json.Decode.list collapsableGroupDecoder))
         (Json.Decode.field "showModel" Json.Decode.bool)
-        (Json.Decode.oneOf [ Json.Decode.field "showAllClients" Json.Decode.bool, Json.Decode.succeed True ])
+        (Json.Decode.map2 Tuple.pair
+            (Json.Decode.oneOf [ Json.Decode.field "showAllClients" Json.Decode.bool, Json.Decode.succeed True ])
+            (Json.Decode.oneOf [ Json.Decode.field "showEveryStep" Json.Decode.bool, Json.Decode.succeed False ])
+        )
         (Json.Decode.field "diffWithIndex" (Json.Decode.nullable Json.Decode.int))
 
 
@@ -6206,6 +6486,7 @@ testToLocalStorage testView2 =
                 testView2.precomputed.collapsableGroupRanges
         , showModel = testView2.showModel
         , showAllClients = testView2.showAllClients
+        , showEveryStep = testView2.showEveryStep
         , diffWithIndex = testView2.diffWithIndex
         }
 
@@ -6233,7 +6514,7 @@ stepTo :
         ( TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
         , Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
         )
-stepTo centerScrollView stepIndex currentTest =
+stepTo fromArrowKey stepIndex currentTest =
     case Array.get stepIndex currentTest.steps of
         Just step ->
             let
@@ -6242,7 +6523,12 @@ stepTo centerScrollView stepIndex currentTest =
                     eventTypeToTimelineType step.eventType
 
                 timelineIndex =
-                    arrayFindIndex newTimeline currentTest.precomputed.timelines |> Maybe.withDefault currentTest.timelineIndex
+                    if fromArrowKey && not currentTest.showEveryStep && not (isShowingAllClients currentTest) then
+                        -- Arrow keys go through what everyone did, while you keep looking at the same client
+                        currentTest.timelineIndex
+
+                    else
+                        arrayFindIndex newTimeline currentTest.precomputed.timelines |> Maybe.withDefault currentTest.timelineIndex
 
                 currentTest2 =
                     { currentTest | stepIndex = stepIndex, timelineIndex = timelineIndex }
@@ -6250,14 +6536,14 @@ stepTo centerScrollView stepIndex currentTest =
             ( currentTest2
             , Cmd.batch
                 [ testToLocalStorage currentTest2
-                , if centerScrollView then
+                , if fromArrowKey then
                     Task.andThen
                         (\container ->
                             let
                                 stepIndex2 : Int
                                 stepIndex2 =
                                     adjustColumnIndex
-                                        (collapsedRanges currentTest2.collapsedGroups currentTest2.precomputed.collapsableGroupRanges)
+                                        (collapsedRanges currentTest2.collapsedGroups currentTest2.precomputed)
                                         stepIndex
 
                                 x =
@@ -6471,7 +6757,7 @@ eventTypeToTimelineType eventType =
 
         CheckStateEvent { checkType } ->
             case checkType of
-                CheckFrontendView clientId ->
+                CheckFrontendView clientId _ ->
                     FrontendTimeline clientId
 
                 CheckFrontendState clientId ->
@@ -6621,7 +6907,7 @@ nextTimelineStep skipTestEvents stepIndex timeline test =
         let
             collapsedRanges2 : List CollapsableRange
             collapsedRanges2 =
-                collapsedRanges test.collapsedGroups test.precomputed.collapsableGroupRanges
+                collapsedRanges test.collapsedGroups test.precomputed
         in
         Array.slice (stepIndex + 1) (Array.length test.steps) test.steps
             |> Array.foldl
@@ -6659,9 +6945,9 @@ previousTimelineStep :
     -> CurrentTimeline
     -> Array (Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
     -> SeqSet Int
-    -> List CollapsableRange
+    -> TestViewPrecomputed
     -> Maybe ( Int, Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel )
-previousTimelineStep skipCollapsedEvents skipTestEvents stepIndex timeline steps collapsedGroups collapsableGroupRanges =
+previousTimelineStep skipCollapsedEvents skipTestEvents stepIndex timeline steps collapsedGroups precomputed =
     if stepIndex <= 0 then
         Nothing
 
@@ -6669,7 +6955,7 @@ previousTimelineStep skipCollapsedEvents skipTestEvents stepIndex timeline steps
         let
             collapsedRanges2 : List CollapsableRange
             collapsedRanges2 =
-                collapsedRanges collapsedGroups collapsableGroupRanges
+                collapsedRanges collapsedGroups precomputed
         in
         Array.slice 0 stepIndex steps
             |> Array.foldr
@@ -7406,8 +7692,13 @@ eventLabel eventType =
 
         CheckStateEvent { checkType } ->
             case checkType of
-                CheckFrontendView _ ->
-                    "Check frontend view"
+                CheckFrontendView _ describe ->
+                    case describe () of
+                        Just description ->
+                            "Check frontend view: " ++ description
+
+                        Nothing ->
+                            "Check frontend view"
 
                 CheckFrontendState _ ->
                     "Check frontend state"
@@ -7650,16 +7941,68 @@ currentStepText stepIndex currentStep testView_ =
         fullMsg : String
         fullMsg =
             eventLabel currentStep.eventType
+
+        moreChecks : List (Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+        moreChecks =
+            foldedChecks stepIndex testView_
     in
     Html.div
-        [ Html.Attributes.style "padding" "4px", Html.Attributes.title fullMsg ]
+        [ Html.Attributes.style "padding" "4px"
+        , Html.Attributes.title (fullMsg :: List.map (.eventType >> eventLabel) moreChecks |> String.join "\n")
+        ]
         [ " "
-            ++ String.fromInt (stepIndex + 1)
+            ++ stepNumber testView_ stepIndex
             ++ "/"
-            ++ String.fromInt (Array.length testView_.steps)
+            ++ stepNumber testView_ (Array.length testView_.steps - 1)
             ++ (" " ++ ellipsis2 100 fullMsg)
+            ++ (case List.length moreChecks of
+                    0 ->
+                        ""
+
+                    1 ->
+                        " and 1 more check"
+
+                    count ->
+                        " and " ++ String.fromInt count ++ " more checks"
+               )
+            ++ timeSincePreviousStep stepIndex currentStep testView_
             |> Html.text
         ]
+
+
+{-| Counts only the steps that aren't folded into another one.
+-}
+stepNumber : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Int -> String
+stepNumber testView_ stepIndex =
+    adjustColumnIndex testView_.precomputed.foldedRanges stepIndex + 1 |> String.fromInt
+
+
+{-| With timers folded away, a long wait doesn't look any different from a short one, so say it.
+-}
+timeSincePreviousStep :
+    Int
+    -> Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+    -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+    -> String
+timeSincePreviousStep stepIndex currentStep testView_ =
+    case ( testView_.showEveryStep, Array.get (foldedInto testView_.precomputed.foldedRanges (stepIndex - 1)) testView_.steps ) of
+        ( False, Just previousStep ) ->
+            let
+                seconds : Int
+                seconds =
+                    (Time.posixToMillis currentStep.time - Time.posixToMillis previousStep.time) // 1000
+            in
+            if seconds < 1 then
+                ""
+
+            else if seconds < 120 then
+                " (" ++ String.fromInt seconds ++ "s later)"
+
+            else
+                " (" ++ String.fromInt (seconds // 60) ++ "min later)"
+
+        _ ->
+            ""
 
 
 {-| -}
@@ -7887,6 +8230,15 @@ addTimelineEvent testView2 collapsedRanges2 event state =
         adjustedColumnIndex : Int
         adjustedColumnIndex =
             adjustColumnIndex collapsedRanges2 state.columnIndex
+
+        -- Folded checks still get an icon, so that a single column shows every client that was checked
+        isHidden : Bool
+        isHidden =
+            if isCheck event.eventType && not testView2.showEveryStep then
+                isEventHidden (collapsedGroupRanges testView2.collapsedGroups testView2.precomputed) state.columnIndex
+
+            else
+                isEventHidden collapsedRanges2 state.columnIndex
     in
     { columnIndex = state.columnIndex + 1
     , dict =
@@ -7896,7 +8248,7 @@ addTimelineEvent testView2 collapsedRanges2 event state =
                 (case maybeTimeline of
                     Just timeline ->
                         { events =
-                            if isEventHidden collapsedRanges2 state.columnIndex then
+                            if isHidden then
                                 timeline.events
 
                             else
@@ -7927,7 +8279,7 @@ addTimelineEvent testView2 collapsedRanges2 event state =
                                 SeqDict.size state.dict
                         in
                         { events =
-                            if isEventHidden collapsedRanges2 state.columnIndex then
+                            if isHidden then
                                 []
 
                             else
@@ -7981,14 +8333,34 @@ timelineRowHeight =
     32
 
 
-collapsedRanges : SeqSet Int -> List CollapsableRange -> List CollapsableRange
-collapsedRanges collapsedGroups collapsableGroupRanges =
+{-| Everything that's hidden right now: collapsed groups, and steps that are folded into the main step they follow from.
+-}
+collapsedRanges : SeqSet Int -> TestViewPrecomputed -> List CollapsableRange
+collapsedRanges collapsedGroups precomputed =
+    let
+        groups : List CollapsableRange
+        groups =
+            collapsedGroupRanges collapsedGroups precomputed
+    in
+    groups
+        ++ List.filter
+            (\range ->
+                List.any
+                    (\group2 -> group2.startIndex <= range.startIndex && range.startIndex < group2.endIndex)
+                    groups
+                    |> not
+            )
+            precomputed.foldedRanges
+
+
+collapsedGroupRanges : SeqSet Int -> TestViewPrecomputed -> List CollapsableRange
+collapsedGroupRanges collapsedGroups precomputed =
     let
         list : List CollapsableRange
         list =
             List.filter
                 (\range -> SeqSet.member range.startIndex collapsedGroups)
-                collapsableGroupRanges
+                precomputed.collapsableGroupRanges
     in
     List.filter
         (\range ->
@@ -7998,6 +8370,43 @@ collapsedRanges collapsedGroups collapsableGroupRanges =
                 |> not
         )
         list
+
+
+{-| The step that this one is folded into, or the step itself if it isn't folded.
+-}
+foldedInto : List CollapsableRange -> Int -> Int
+foldedInto foldedRanges stepIndex =
+    List.filter (\range -> range.startIndex < stepIndex && stepIndex <= range.endIndex) foldedRanges
+        |> List.head
+        |> Maybe.map .startIndex
+        |> Maybe.withDefault stepIndex
+
+
+{-| Checks that are folded into the check in this step.
+-}
+foldedChecks :
+    Int
+    -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+    -> List (Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+foldedChecks stepIndex testView_ =
+    case List.filter (\range -> range.startIndex == stepIndex) testView_.precomputed.foldedRanges of
+        range :: _ ->
+            Array.slice (range.startIndex + 1) (range.endIndex + 1) testView_.steps
+                |> Array.toList
+                |> List.filter (\event -> isCheck event.eventType)
+
+        [] ->
+            []
+
+
+isCheck : EventType toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Bool
+isCheck eventType =
+    case eventType of
+        CheckStateEvent _ ->
+            True
+
+        _ ->
+            False
 
 
 {-| -}
@@ -8096,7 +8505,7 @@ timelineViewHelperShowModel collapsedGroups timelineWidth timelineIndex stepInde
     let
         collapsedRanges2 : List CollapsableRange
         collapsedRanges2 =
-            collapsedRanges collapsedGroups precomputed.collapsableGroupRanges
+            collapsedRanges collapsedGroups precomputed
 
         timelineCount : Int
         timelineCount =
@@ -8189,7 +8598,7 @@ timelineViewHelperHideModel collapsedGroups timelineWidth timelineIndex stepInde
     let
         collapsedRanges2 : List CollapsableRange
         collapsedRanges2 =
-            collapsedRanges collapsedGroups precomputed.collapsableGroupRanges
+            collapsedRanges collapsedGroups precomputed
 
         timelineCount : Int
         timelineCount =
@@ -8629,7 +9038,7 @@ countCollapsedEvents :
     -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
     -> List (Html msg)
 countCollapsedEvents collapsedRanges2 existingTimelines adjustedColumIndex range testView2 =
-    Array.foldl
+    List.foldl
         (\event timelines ->
             case event.eventType of
                 CollapsableGroupStart _ ->
@@ -8685,7 +9094,12 @@ countCollapsedEvents collapsedRanges2 existingTimelines adjustedColumIndex range
                         timelines
         )
         (SeqDict.map (\_ data -> { arrows = [], eventCount = 0, rowIndex = data.rowIndex, noErrors = True }) existingTimelines)
-        (Array.slice (range.startIndex + 1) range.endIndex testView2.steps)
+        (Array.toIndexedList testView2.steps
+            |> List.drop (range.startIndex + 1)
+            |> List.take (range.endIndex - range.startIndex - 1)
+            |> List.filter (\( index, _ ) -> not (isEventHidden testView2.precomputed.foldedRanges index))
+            |> List.map Tuple.second
+        )
         |> SeqDict.toList
         |> List.sortBy (\( _, data ) -> data.rowIndex)
         |> List.concatMap
@@ -8962,7 +9376,7 @@ currentStepIndex timelineIndex stepIndex collapsedGroups steps precomputed =
             (currentTimeline timelineIndex precomputed.timelines)
             steps
             collapsedGroups
-            precomputed.collapsableGroupRanges
+            precomputed
     of
         Just ( currentIndex, _ ) ->
             Just currentIndex
@@ -9010,21 +9424,26 @@ timelineTypeToName timeline =
 
 visibleStepIndex : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Int
 visibleStepIndex testView_ =
-    case
-        previousTimelineStep
-            False
-            testView_.showModel
-            (testView_.stepIndex + 1)
-            (currentTimeline testView_.timelineIndex testView_.precomputed.timelines)
-            testView_.steps
-            testView_.collapsedGroups
-            testView_.precomputed.collapsableGroupRanges
-    of
-        Just ( stepIndex2, _ ) ->
-            stepIndex2
+    if testView_.showEveryStep then
+        case
+            previousTimelineStep
+                False
+                testView_.showModel
+                (testView_.stepIndex + 1)
+                (currentTimeline testView_.timelineIndex testView_.precomputed.timelines)
+                testView_.steps
+                testView_.collapsedGroups
+                testView_.precomputed
+        of
+            Just ( stepIndex2, _ ) ->
+                stepIndex2
 
-        Nothing ->
-            testView_.stepIndex
+            Nothing ->
+                testView_.stepIndex
+
+    else
+        -- The selected step isn't always on the selected timeline. We show what the selected timeline looked like at that point.
+        testView_.stepIndex
 
 
 {-| -}
@@ -9051,7 +9470,7 @@ testView ( windowWidth, windowHeight ) instructions testView_ =
                         (currentTimeline testView_.timelineIndex testView_.precomputed.timelines)
                         testView_.steps
                         testView_.collapsedGroups
-                        testView_.precomputed.collapsableGroupRanges
+                        testView_.precomputed
             in
             if testView_.showModel then
                 let
@@ -9116,7 +9535,7 @@ testView ( windowWidth, windowHeight ) instructions testView_ =
                                         [ Html.text
                                             (timelineName
                                                 ++ ", step "
-                                                ++ String.fromInt (currentStepIndex2 + 1)
+                                                ++ stepNumber testView_ currentStepIndex2
                                             )
                                         ]
                                     , Html.text " with "
@@ -9125,7 +9544,7 @@ testView ( windowWidth, windowHeight ) instructions testView_ =
                                         [ Html.text
                                             (otherTimelineName
                                                 ++ ", step "
-                                                ++ String.fromInt (previousStepIndex + 1)
+                                                ++ stepNumber testView_ previousStepIndex
                                             )
                                         ]
                                     ]
@@ -9142,7 +9561,7 @@ testView ( windowWidth, windowHeight ) instructions testView_ =
                                     [ "Viewing "
                                         ++ timelineName
                                         ++ ", step "
-                                        ++ String.fromInt (currentStepIndex2 + 1)
+                                        ++ stepNumber testView_ currentStepIndex2
                                         ++ " (right click timeline to compare models)"
                                         |> Html.text
                                     ]
@@ -9183,7 +9602,15 @@ testView ( windowWidth, windowHeight ) instructions testView_ =
                             BackendTimeline ->
                                 [ centeredText "There is no view to display for the backend" ]
                        )
-                    ++ cursorView currentStep testView_
+                    ++ (if
+                            testView_.showEveryStep
+                                || (eventTypeToTimelineType currentStep.eventType == currentTimeline testView_.timelineIndex testView_.precomputed.timelines)
+                        then
+                            cursorView currentStep testView_
+
+                        else
+                            []
+                       )
 
         Nothing ->
             []
@@ -9371,7 +9798,7 @@ neighbouringStep direction stepIndex testView_ =
     if stepIndex < 0 || stepIndex >= Array.length testView_.steps then
         Nothing
 
-    else if isEventHidden (collapsedRanges testView_.collapsedGroups testView_.precomputed.collapsableGroupRanges) stepIndex then
+    else if isEventHidden (collapsedRanges testView_.collapsedGroups testView_.precomputed) stepIndex then
         neighbouringStep direction (stepIndex + direction) testView_
 
     else
@@ -9726,6 +10153,14 @@ testOverlay windowWidth testView_ stepIndex currentStep =
                       else
                         overlayButton PressedShowAllClients "Show all clients"
                     ]
+            , Html.div
+                [ Html.Attributes.style "padding-left" "8px", Html.Attributes.style "display" "flex" ]
+                [ if testView_.showEveryStep then
+                    overlayButton (PressedShowEveryStep False) "Show main steps"
+
+                  else
+                    overlayButton (PressedShowEveryStep True) "Show every step"
+                ]
             , Html.div
                 [ Html.Attributes.style "display" "inline-block", Html.Attributes.style "padding" "4px" ]
                 [ Html.text testView_.testName ]
