@@ -69,11 +69,12 @@ import Effect.Command exposing (BackendOnly, FrontendOnly)
 import Effect.Http
 import Effect.Internal exposing (Command(..), File, NavigationKey(..), Task(..))
 import Effect.Lamdera exposing (ClientId, SessionId)
+import Effect.Playback
 import Effect.Snapshot exposing (Snapshot)
 import Effect.StepText exposing (Part(..))
 import Effect.Subscription exposing (Subscription)
 import Effect.TreeView exposing (CollapsedField(..), PathNode)
-import Effect.ViewerFrame
+import Effect.ViewerFrame exposing (Rect, Target(..))
 import Effect.ViewerIcon as Icon exposing (Icon)
 import Effect.ViewerStyle
 import Effect.WebGL.Texture
@@ -5487,7 +5488,12 @@ type alias TestView toBackend frontendMsg frontendModel toFrontend backendMsg ba
     , collapsedFields : SeqDict (List PathNode) CollapsedField
     , -- Values are the start index for each collapsable group
       collapsedGroups : SeqSet Int
-    , buttonCursor : Maybe { htmlId : HtmlId, x : Float, y : Float, width : Float, height : Float }
+    , -- Where each person last clicked or typed
+      pointers : SeqDict ClientId Pointer
+    , playing : Maybe Playing
+    , speed : Float
+    , -- Goes up every time playback waits for something, so we know which one to listen to
+      playbackTurn : Int
     , timelineViewData : List ( CurrentTimeline, TimelineViewData toBackend frontendMsg frontendModel toFrontend backendMsg backendModel )
     }
 
@@ -5519,6 +5525,28 @@ type OverlayPosition
 type Moment
     = Before
     | After
+
+
+{-| `wasHeld` and `isHeld` are for dragging: whether it's held down before and after the step. `x` and `y` are the tip of the pointer and `target` is what it's going to press, both in pixels of the client's own window.
+-}
+type alias Pointer =
+    { stepIndex : Int, x : Float, y : Float, target : Rect, glideTime : Float, wasHeld : Bool, isHeld : Bool }
+
+
+{-| `shown` is the step on everyone's screen, once we're past the moment before the step.
+-}
+type alias Playing =
+    { phase : Phase, shown : Maybe Int }
+
+
+type Phase
+    = LookingForTarget
+    | MovingPointer
+    | Pressing
+    | Typing
+    | -- What the step led to, and what's left of it to show
+      Flowing (List Int)
+    | Resting
 
 
 type Panel
@@ -5557,7 +5585,11 @@ type Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
     | PressedTimelineEvent MouseButton Float Float Float
     | PressedTimelineEvent2 MouseButton Float Float
     | PressedTimeline CurrentTimeline
-    | GotButtonPosition HtmlId (Result Browser.Dom.Error Browser.Dom.Element)
+    | PressedMainStep Int
+    | PressedPlay
+    | PressedSpeed
+    | PlaybackContinues Int
+    | GotTarget { testIndex : Int, stepIndex : Int, clientId : ClientId } (Result () Rect)
 
 
 type MouseButton
@@ -5800,7 +5832,10 @@ viewTest test index settings (Model model) =
                                 |> not
                         )
             , collapsedFields = SeqDict.empty
-            , buttonCursor = Nothing
+            , pointers = SeqDict.empty
+            , playing = Nothing
+            , speed = 1
+            , playbackTurn = 0
             , timelineViewData = []
             }
     in
@@ -5824,12 +5859,6 @@ viewTest test index settings (Model model) =
             |> Task.attempt (\_ -> NoOp)
         , scrollToStep currentTest
         , updateUrl currentTest
-        , case Array.get stepIndex2 state.history of
-            Just step ->
-                getButtonPosition step
-
-            Nothing ->
-                Cmd.none
         ]
     )
 
@@ -5848,7 +5877,7 @@ update config msg model =
         ( model2, cmd ) =
             updateHelper config msg model |> checkCachedElmValue
     in
-    ( model2, Cmd.batch [ cmd, moveFrames model model2 ] )
+    ( model2, Cmd.batch [ cmd, moveFrames model model2, lookForTarget model model2 ] )
 
 
 {-| Get the iframes to show the step that we're at now.
@@ -5877,8 +5906,70 @@ moveFrames (Model before) (Model after) =
 
 moveFrame : Int -> ClientId -> Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
 moveFrame stepIndex clientId =
-    Effect.ViewerFrame.setFragment { iframeId = frameId clientId, fragment = String.fromInt stepIndex }
+    Effect.ViewerFrame.setFragment { iframeId = frameId clientId, stepIndex = stepIndex }
         |> Task.perform (\() -> NoOp)
+
+
+{-| When we get to the moment before someone does something, see where on their screen it is so that the pointer can go there.
+-}
+lookForTarget :
+    Model toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+    -> Model toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+    -> Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+lookForTarget (Model before) (Model after) =
+    let
+        isNew : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Bool
+        isNew currentTest =
+            case before.currentTest of
+                Just previous ->
+                    (shownStepIndex previous /= shownStepIndex currentTest)
+                        || not (isBeforeStep previous)
+                        || (isLookingForTarget currentTest && not (isLookingForTarget previous))
+
+                Nothing ->
+                    True
+    in
+    case ( after.onlyClient, after.currentTest ) of
+        ( Nothing, Just currentTest ) ->
+            if isBeforeStep currentTest && isNew currentTest then
+                locateTarget currentTest
+
+            else
+                Cmd.none
+
+        _ ->
+            Cmd.none
+
+
+locateTarget : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+locateTarget currentTest =
+    let
+        stepIndex : Int
+        stepIndex =
+            visibleStepIndex currentTest
+    in
+    case Array.get stepIndex currentTest.steps |> Maybe.andThen gestureInStep of
+        Just { clientId, target } ->
+            Effect.ViewerFrame.locate { iframeId = frameId clientId, stepIndex = stepIndex } target
+                |> Task.attempt (GotTarget { testIndex = currentTest.index, stepIndex = stepIndex, clientId = clientId })
+
+        Nothing ->
+            Cmd.none
+
+
+isLookingForTarget : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Bool
+isLookingForTarget currentTest =
+    Maybe.map .phase currentTest.playing == Just LookingForTarget
+
+
+isBeforeStep : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Bool
+isBeforeStep currentTest =
+    case Array.get (visibleStepIndex currentTest) currentTest.steps of
+        Just step ->
+            shownMoment step currentTest == Before && Maybe.andThen .shown currentTest.playing == Nothing
+
+        Nothing ->
+            False
 
 
 frameId : ClientId -> String
@@ -5909,14 +6000,7 @@ updateHelper config msg (Model model) =
                 ( Just _, Just onlyClient ) ->
                     updateCurrentTest
                         (\currentTest ->
-                            ( { currentTest | stepIndex = onlyClient.stepIndex, buttonCursor = Nothing }
-                            , case Array.get onlyClient.stepIndex currentTest.steps of
-                                Just step ->
-                                    getButtonPosition step
-
-                                Nothing ->
-                                    Cmd.none
-                            )
+                            ( { currentTest | stepIndex = onlyClient.stepIndex }, Cmd.none )
                         )
                         (Model { model | onlyClient = Just onlyClient })
 
@@ -6125,7 +6209,49 @@ updateHelper config msg (Model model) =
                 (Model model)
 
         PressedMoment moment ->
-            updateCurrentTest (\currentTest -> ( { currentTest | moment = Just moment }, Cmd.none )) (Model model)
+            updateCurrentTest (\currentTest -> ( { currentTest | moment = Just moment, playing = Nothing }, Cmd.none )) (Model model)
+
+        PressedPlay ->
+            updateCurrentTest pressPlay (Model model)
+
+        PressedSpeed ->
+            updateCurrentTest
+                (\currentTest -> ( { currentTest | speed = Effect.Playback.nextSpeed currentTest.speed }, Cmd.none ))
+                (Model model)
+
+        PlaybackContinues turn ->
+            updateCurrentTest
+                (\currentTest ->
+                    if turn == currentTest.playbackTurn then
+                        continuePlaying currentTest
+
+                    else
+                        ( currentTest, Cmd.none )
+                )
+                (Model model)
+
+        GotTarget { testIndex, stepIndex, clientId } result ->
+            updateCurrentTest
+                (\currentTest ->
+                    if currentTest.index == testIndex && visibleStepIndex currentTest == stepIndex then
+                        gotTarget (Tuple.first model.windowSize) clientId (Result.toMaybe result) currentTest
+
+                    else
+                        ( currentTest, Cmd.none )
+                )
+                (Model model)
+
+        PressedMainStep direction ->
+            updateCurrentTest
+                (\currentTest ->
+                    case nextMainStep direction currentTest of
+                        Just stepIndex ->
+                            stepTo True stepIndex currentTest
+
+                        Nothing ->
+                            ( currentTest, Cmd.none )
+                )
+                (Model model)
 
         PressedStep stepIndex ->
             updateCurrentTest (stepTo True stepIndex) (Model model)
@@ -6153,7 +6279,14 @@ updateHelper config msg (Model model) =
             ( Model model
             , case model.currentTest of
                 Just currentTest ->
-                    moveFrame (shownStepIndex currentTest) clientId
+                    Cmd.batch
+                        [ moveFrame (shownStepIndex currentTest) clientId
+                        , if isBeforeStep currentTest && actingClient currentTest == Just clientId then
+                            locateTarget currentTest
+
+                          else
+                            Cmd.none
+                        ]
 
                 Nothing ->
                     Cmd.none
@@ -6174,6 +6307,12 @@ updateHelper config msg (Model model) =
 
                         "e" ->
                             updateHelper config (PressedShowEveryStep (not currentTest.showEveryStep)) (Model model)
+
+                        "p" ->
+                            updateHelper config PressedPlay (Model model)
+
+                        " " ->
+                            updateHelper config PressedPlay (Model model)
 
                         "b" ->
                             case Array.get (visibleStepIndex currentTest) currentTest.steps |> Maybe.map (\step -> shownMoment step currentTest) of
@@ -6337,15 +6476,7 @@ updateHelper config msg (Model model) =
             ( Model { model | windowSize = ( width, height ) }
             , case model.currentTest of
                 Just currentTest ->
-                    [ scrollToStep currentTest
-                    , case Array.get (visibleStepIndex currentTest) currentTest.steps of
-                        Just step ->
-                            getButtonPosition step
-
-                        Nothing ->
-                            Cmd.none
-                    ]
-                        |> Cmd.batch
+                    scrollToStep currentTest
 
                 Nothing ->
                     Cmd.none
@@ -6456,29 +6587,6 @@ updateHelper config msg (Model model) =
 
                         Nothing ->
                             ( currentTest, Cmd.none )
-                )
-                (Model model)
-
-        GotButtonPosition htmlId result ->
-            updateCurrentTest
-                (\currentTest ->
-                    ( { currentTest
-                        | buttonCursor =
-                            case result of
-                                Ok { element } ->
-                                    Just
-                                        { htmlId = htmlId
-                                        , x = element.x
-                                        , y = element.y
-                                        , width = element.width
-                                        , height = element.height
-                                        }
-
-                                Err _ ->
-                                    Nothing
-                      }
-                    , Cmd.none
-                    )
                 )
                 (Model model)
 
@@ -6744,7 +6852,7 @@ stepTo fromArrowKey stepIndex currentTest =
                         arrayFindIndex newTimeline currentTest.precomputed.timelines |> Maybe.withDefault currentTest.timelineIndex
 
                 currentTest2 =
-                    { currentTest | stepIndex = stepIndex, timelineIndex = timelineIndex, moment = Nothing }
+                    { currentTest | stepIndex = stepIndex, timelineIndex = timelineIndex, moment = Nothing, playing = Nothing }
             in
             ( currentTest2
             , Cmd.batch
@@ -6868,76 +6976,683 @@ firstInterestingStep steps =
             firstWhere (\step -> not (SeqDict.isEmpty step.frontends)) |> Maybe.withDefault 0
 
 
-getButtonPosition :
-    Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
-    -> Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
-getButtonPosition step =
+{-| What someone does with their pointer or keyboard in this step, and to what.
+-}
+type alias Gesture =
+    { clientId : ClientId
+    , target : Target
+    , place : Place
+    , kind : GestureKind
+    }
+
+
+type Place
+    = Middle
+    | FromCorner ( Float, Float )
+    | -- A missing coordinate is the middle of the target
+      OnScreen (Maybe Float) (Maybe Float)
+    | WhereItWas
+
+
+type GestureKind
+    = Presses
+    | HoldsDown
+    | Moves
+    | LetsGo
+    | Types { fieldId : String, text : String }
+    | -- The key, or the name of an event that has no other look
+      ShowsKey String
+
+
+gestureInStep : Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Maybe Gesture
+gestureInStep step =
     case step.eventType of
-        UserInputEvent { inputType } ->
+        UserInputEvent { clientId, inputType } ->
             let
-                shouldGetButtonPosition =
-                    case inputType of
-                        UserClicksButton htmlId ->
-                            Just htmlId
+                on : HtmlId -> GestureKind -> Maybe Gesture
+                on htmlId kind =
+                    Just { clientId = clientId, target = Element (idText htmlId), place = Middle, kind = kind }
 
-                        UserPointerDownEvent htmlId _ ->
-                            Just htmlId
+                at : HtmlId -> PointerEvent -> GestureKind -> Maybe Gesture
+                at htmlId offset kind =
+                    Just { clientId = clientId, target = Element (idText htmlId), place = FromCorner offset, kind = kind }
 
-                        UserPointerUpEvent htmlId _ ->
-                            Just htmlId
-
-                        UserPointerEnterEvent htmlId _ ->
-                            Just htmlId
-
-                        UserPointerLeaveEvent htmlId _ ->
-                            Just htmlId
-
-                        UserPointerOutEvent htmlId _ ->
-                            Just htmlId
-
-                        UserPointerMoveEvent htmlId _ ->
-                            Just htmlId
-
-                        UserPointerOverEvent htmlId _ ->
-                            Just htmlId
-
-                        UserPointerCancelEvent htmlId _ ->
-                            Just htmlId
-
-                        UserMouseEnterEvent htmlId _ ->
-                            Just htmlId
-
-                        UserMouseLeaveEvent htmlId _ ->
-                            Just htmlId
-
-                        UserMouseOutEvent htmlId _ ->
-                            Just htmlId
-
-                        UserMouseMoveEvent htmlId _ ->
-                            Just htmlId
-
-                        UserMouseOverEvent htmlId _ ->
-                            Just htmlId
-
-                        UserMouseUpEvent htmlId _ ->
-                            Just htmlId
-
-                        UserMouseDownEvent htmlId _ ->
-                            Just htmlId
-
-                        _ ->
-                            Nothing
+                idText : HtmlId -> String
+                idText =
+                    Effect.Browser.Dom.idToString
             in
-            case shouldGetButtonPosition of
-                Just htmlId ->
-                    Browser.Dom.getElement (Effect.Browser.Dom.idToString htmlId)
-                        |> Task.attempt (GotButtonPosition htmlId)
+            case inputType of
+                UserClicksButton htmlId ->
+                    on htmlId Presses
 
-                Nothing ->
-                    Cmd.none
+                UserInputsText htmlId text ->
+                    on htmlId (Types { fieldId = idText htmlId, text = text })
+
+                UserPressesKey htmlId key options ->
+                    on htmlId (ShowsKey (Effect.Playback.keyName (List.map keyOptionName options) key))
+
+                UserClicksLink href ->
+                    Just { clientId = clientId, target = LinkTo href, place = Middle, kind = Presses }
+
+                UserResizesWindow _ ->
+                    Nothing
+
+                UserPointerDownEvent htmlId offset ->
+                    at htmlId offset HoldsDown
+
+                UserPointerUpEvent htmlId offset ->
+                    at htmlId offset LetsGo
+
+                UserPointerEnterEvent htmlId offset ->
+                    at htmlId offset Moves
+
+                UserPointerLeaveEvent htmlId offset ->
+                    at htmlId offset LetsGo
+
+                UserPointerOutEvent htmlId offset ->
+                    at htmlId offset LetsGo
+
+                UserPointerMoveEvent htmlId offset ->
+                    at htmlId offset Moves
+
+                UserPointerOverEvent htmlId offset ->
+                    at htmlId offset Moves
+
+                UserPointerCancelEvent htmlId offset ->
+                    at htmlId offset LetsGo
+
+                UserTouchCancelEvent htmlId _ ->
+                    on htmlId LetsGo
+
+                UserTouchStartEvent htmlId _ ->
+                    on htmlId HoldsDown
+
+                UserTouchEndEvent htmlId _ ->
+                    on htmlId LetsGo
+
+                UserTouchMoveEvent htmlId _ ->
+                    on htmlId Moves
+
+                UserMouseEnterEvent htmlId offset ->
+                    at htmlId offset Moves
+
+                UserMouseLeaveEvent htmlId offset ->
+                    at htmlId offset LetsGo
+
+                UserMouseOutEvent htmlId offset ->
+                    at htmlId offset LetsGo
+
+                UserMouseMoveEvent htmlId offset ->
+                    at htmlId offset Moves
+
+                UserMouseOverEvent htmlId offset ->
+                    at htmlId offset Moves
+
+                UserMouseUpEvent htmlId offset ->
+                    at htmlId offset LetsGo
+
+                UserMouseDownEvent htmlId offset ->
+                    at htmlId offset HoldsDown
+
+                UserFocusEvent htmlId ->
+                    on htmlId Presses
+
+                UserBlurEvent _ ->
+                    Nothing
+
+                UserWheelEvent htmlId ->
+                    on htmlId Moves
+
+                UserCustomEvent htmlId "submit" _ ->
+                    Just { clientId = clientId, target = SubmitButton (idText htmlId), place = Middle, kind = Presses }
+
+                UserCustomEvent htmlId "click" _ ->
+                    on htmlId Presses
+
+                UserCustomEvent htmlId eventName value ->
+                    let
+                        dragging : GestureKind -> Maybe Gesture
+                        dragging kind =
+                            Just
+                                { clientId = clientId
+                                , target = Element (idText htmlId)
+                                , place =
+                                    case Json.Decode.decodeValue decodePlace value of
+                                        Ok place ->
+                                            place
+
+                                        Err _ ->
+                                            WhereItWas
+                                , kind = kind
+                                }
+                    in
+                    if List.member eventName [ "pointerdown", "mousedown", "touchstart" ] then
+                        dragging HoldsDown
+
+                    else if List.member eventName [ "pointermove", "mousemove", "touchmove" ] then
+                        dragging Moves
+
+                    else if List.member eventName [ "pointerup", "pointercancel", "mouseup", "touchend", "touchcancel" ] then
+                        dragging LetsGo
+
+                    else
+                        on htmlId (ShowsKey eventName)
 
         _ ->
-            Cmd.none
+            Nothing
+
+
+{-| Tests with their own pointer events only have the fields that the app looks at. Without a position the pointer stays where it was.
+-}
+decodePlace : Json.Decode.Decoder Place
+decodePlace =
+    let
+        coordinate : String -> Json.Decode.Decoder Float
+        coordinate axis =
+            Json.Decode.oneOf
+                [ Json.Decode.field ("client" ++ axis) Json.Decode.float
+                , Json.Decode.field ("page" ++ axis) Json.Decode.float
+                ]
+
+        onScreen : Json.Decode.Decoder Place
+        onScreen =
+            Json.Decode.oneOf
+                [ Json.Decode.map2 (\x y -> OnScreen (Just x) (Just y)) (coordinate "X") (coordinate "Y")
+                , Json.Decode.map (\y -> OnScreen Nothing (Just y)) (coordinate "Y")
+                , Json.Decode.map (\x -> OnScreen (Just x) Nothing) (coordinate "X")
+                ]
+    in
+    Json.Decode.oneOf
+        [ onScreen
+        , Json.Decode.at [ "touches", "0" ] onScreen
+        , Json.Decode.map2
+            (\x y -> FromCorner ( x, y ))
+            (Json.Decode.field "offsetX" Json.Decode.float)
+            (Json.Decode.field "offsetY" Json.Decode.float)
+        ]
+
+
+keyOptionName : KeyOptions -> String
+keyOptionName option =
+    case option of
+        Key_ShiftHeld ->
+            "Shift"
+
+        Key_CtrlHeld ->
+            "Ctrl"
+
+        Key_MetaHeld ->
+            "Cmd"
+
+        Key_AltHeld ->
+            "Alt"
+
+
+actingClient : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Maybe ClientId
+actingClient currentTest =
+    Array.get (visibleStepIndex currentTest) currentTest.steps
+        |> Maybe.andThen gestureInStep
+        |> Maybe.map .clientId
+
+
+{-| Someone's screen says where the button is, so the pointer can go there. While playing, it gets pressed next.
+-}
+gotTarget : Int -> ClientId -> Maybe Rect -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> ( TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel, Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel) )
+gotTarget windowWidth clientId maybeRect currentTest =
+    let
+        stepIndex : Int
+        stepIndex =
+            visibleStepIndex currentTest
+
+        isLooking : Bool
+        isLooking =
+            isLookingForTarget currentTest
+    in
+    case ( maybeRect, Array.get stepIndex currentTest.steps |> Maybe.andThen gestureInStep ) of
+        ( Just rect, Just gesture ) ->
+            let
+                previous : Maybe Pointer
+                previous =
+                    SeqDict.get clientId currentTest.pointers
+
+                middle : ( Float, Float )
+                middle =
+                    ( rect.x + rect.width / 2, rect.y + rect.height / 2 )
+
+                ( x, y ) =
+                    case ( gesture.place, gesture.kind ) of
+                        ( FromCorner ( offsetX, offsetY ), _ ) ->
+                            ( rect.x + offsetX, rect.y + offsetY )
+
+                        ( OnScreen screenX screenY, _ ) ->
+                            ( Maybe.withDefault (Tuple.first middle) screenX, Maybe.withDefault (Tuple.second middle) screenY )
+
+                        ( WhereItWas, _ ) ->
+                            Maybe.map (\pointer -> ( pointer.x, pointer.y )) previous |> Maybe.withDefault middle
+
+                        ( Middle, Types _ ) ->
+                            -- Out of the way of the text
+                            ( rect.x + rect.width * 0.75, rect.y + min 60 (rect.height * 0.6) )
+
+                        ( Middle, _ ) ->
+                            middle
+
+                isHeldNow : Bool
+                isHeldNow =
+                    Maybe.map .isHeld previous |> Maybe.withDefault False
+
+                ( wasHeld, isHeld ) =
+                    case gesture.kind of
+                        HoldsDown ->
+                            ( False, True )
+
+                        Moves ->
+                            ( isHeldNow, isHeldNow )
+
+                        LetsGo ->
+                            ( isHeldNow, False )
+
+                        _ ->
+                            ( False, False )
+
+                glideTime : Float
+                glideTime =
+                    case previous of
+                        Just from ->
+                            -- The screens are usually drawn smaller than they are
+                            Effect.Playback.glideTime (sqrt ((x - from.x) ^ 2 + (y - from.y) ^ 2) * min 1 (toFloat windowWidth / 2400))
+                                |> min
+                                    (if currentTest.playing == Nothing then
+                                        260
+
+                                     else
+                                        1000
+                                    )
+                                |> (\milliseconds -> milliseconds / currentTest.speed)
+
+                        Nothing ->
+                            180 / currentTest.speed
+
+                currentTest2 : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+                currentTest2 =
+                    { currentTest
+                        | pointers =
+                            SeqDict.insert
+                                clientId
+                                { stepIndex = stepIndex, x = x, y = y, target = rect, glideTime = glideTime, wasHeld = wasHeld, isHeld = isHeld }
+                                currentTest.pointers
+                    }
+            in
+            if isLooking then
+                playAfter
+                    (glideTime
+                        * currentTest.speed
+                        + (if wasHeld then
+                            0
+
+                           else
+                            140
+                          )
+                    )
+                    { phase = MovingPointer, shown = Nothing }
+                    currentTest2
+
+            else
+                ( currentTest2, Cmd.none )
+
+        _ ->
+            if isLooking then
+                -- It isn't on the screen, so there's nowhere to point
+                playAfter 300 { phase = Pressing, shown = Nothing } { currentTest | pointers = SeqDict.remove clientId currentTest.pointers }
+
+            else
+                ( { currentTest | pointers = SeqDict.remove clientId currentTest.pointers }, Cmd.none )
+
+
+pressPlay : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> ( TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel, Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel) )
+pressPlay currentTest =
+    let
+        stepIndex : Int
+        stepIndex =
+            visibleStepIndex currentTest
+    in
+    if currentTest.playing /= Nothing then
+        let
+            isPastPress : Bool
+            isPastPress =
+                case Maybe.map .phase currentTest.playing of
+                    Just LookingForTarget ->
+                        False
+
+                    Just MovingPointer ->
+                        False
+
+                    _ ->
+                        True
+        in
+        ( { currentTest
+            | playing = Nothing
+            , moment =
+                if isPastPress then
+                    Just After
+
+                else
+                    currentTest.moment
+          }
+        , Cmd.none
+        )
+
+    else if isBeforeStep currentTest then
+        playStep stepIndex currentTest
+
+    else
+        case nextStep 1 currentTest of
+            Just next ->
+                playStep next currentTest
+
+            Nothing ->
+                playStep
+                    (firstInterestingStep (Array.map (\step -> { step | testErrors = [] }) currentTest.steps))
+                    { currentTest | pointers = SeqDict.empty }
+
+
+{-| Go to a step and play it: the pointer goes to what it's about, presses it, and then we see what that did.
+-}
+playStep : Int -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> ( TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel, Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel) )
+playStep stepIndex currentTest =
+    let
+        opened : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+        opened =
+            if SeqSet.member stepIndex currentTest.collapsedGroups then
+                -- Otherwise we'd skip everything that's in it
+                toggleGroup stepIndex currentTest
+
+            else
+                currentTest
+
+        ( currentTest2, cmd ) =
+            stepTo True stepIndex opened
+
+        ( currentTest3, cmd2 ) =
+            case Array.get stepIndex currentTest2.steps of
+                Just step ->
+                    if not (List.isEmpty step.testErrors) && stepIndex /= currentTest.stepIndex then
+                        -- This is where the test failed, which is what you came for
+                        ( currentTest2, Cmd.none )
+
+                    else if gestureInStep step == Nothing then
+                        showEffect currentTest2
+
+                    else
+                        ( { currentTest2 | playing = Just { phase = LookingForTarget, shown = Nothing } }, Cmd.none )
+
+                Nothing ->
+                    ( currentTest2, Cmd.none )
+    in
+    ( currentTest3, Cmd.batch [ cmd, cmd2 ] )
+
+
+playAfter : Float -> Playing -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> ( TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel, Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel) )
+playAfter milliseconds playing currentTest =
+    playAfterTask (Process.sleep (milliseconds / currentTest.speed)) playing currentTest
+
+
+playAfterTask : Task.Task Never () -> Playing -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> ( TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel, Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel) )
+playAfterTask task playing currentTest =
+    let
+        turn : Int
+        turn =
+            currentTest.playbackTurn + 1
+    in
+    ( { currentTest | playing = Just playing, playbackTurn = turn }
+    , Effect.ViewerFrame.drawn
+        |> Task.andThen (\() -> task)
+        |> Task.perform (\() -> PlaybackContinues turn)
+    )
+
+
+continuePlaying : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> ( TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel, Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel) )
+continuePlaying currentTest =
+    let
+        stepIndex : Int
+        stepIndex =
+            visibleStepIndex currentTest
+
+        gesture : Maybe Gesture
+        gesture =
+            Array.get stepIndex currentTest.steps |> Maybe.andThen gestureInStep
+    in
+    case currentTest.playing of
+        Nothing ->
+            ( currentTest, Cmd.none )
+
+        Just playing ->
+            case playing.phase of
+                LookingForTarget ->
+                    ( currentTest, Cmd.none )
+
+                MovingPointer ->
+                    case Maybe.map (\{ clientId, kind } -> ( clientId, kind )) gesture of
+                        Just ( clientId, Types { fieldId, text } ) ->
+                            playAfterTask
+                                (Effect.ViewerFrame.typeText
+                                    { iframeId = frameId clientId, stepIndex = stepIndex }
+                                    { fieldId = fieldId
+                                    , text = text
+                                    , milliseconds = clamp 150 1100 (toFloat (String.length text) * 55) / currentTest.speed
+                                    }
+                                    |> Task.andThen (\() -> Process.sleep (200 / currentTest.speed))
+                                )
+                                { phase = Typing, shown = Nothing }
+                                currentTest
+
+                        Just ( _, Moves ) ->
+                            showEffect currentTest
+
+                        Just ( _, LetsGo ) ->
+                            showEffect currentTest
+
+                        _ ->
+                            playAfter 130 { phase = Pressing, shown = Nothing } currentTest
+
+                Pressing ->
+                    showEffect currentTest
+
+                Typing ->
+                    showEffect currentTest
+
+                Flowing (next :: rest) ->
+                    playAfter Effect.Playback.frameTime { phase = Flowing rest, shown = Just next } currentTest
+
+                Flowing [] ->
+                    playAfter (restTime stepIndex currentTest) { playing | phase = Resting } currentTest
+
+                Resting ->
+                    case nextStep 1 currentTest of
+                        Just next ->
+                            playStep next currentTest
+
+                        Nothing ->
+                            ( { currentTest | playing = Nothing, moment = Just After }, Cmd.none )
+
+
+{-| Show what a step did, and then what happened by itself until the next one.
+-}
+showEffect : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> ( TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel, Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel) )
+showEffect currentTest =
+    let
+        stepIndex : Int
+        stepIndex =
+            visibleStepIndex currentTest
+
+        startedAt : Int
+        startedAt =
+            millisAt stepIndex
+
+        millisAt : Int -> Int
+        millisAt index =
+            Array.get index currentTest.steps |> Maybe.map (\step -> Time.posixToMillis step.time) |> Maybe.withDefault 0
+    in
+    case
+        List.filter (\range -> range.startIndex == stepIndex) currentTest.precomputed.foldedRanges
+            |> List.concatMap (\range -> List.range (stepIndex + 1) range.endIndex)
+            |> List.map (\index -> ( index, millisAt index ))
+            |> Effect.Playback.frames startedAt
+    of
+        [] ->
+            playAfter (restTime stepIndex currentTest) { phase = Resting, shown = Just stepIndex } currentTest
+
+        first :: rest ->
+            playAfter
+                (if millisAt first - startedAt <= 1000 && not (List.isEmpty rest) then
+                    -- See what the click did before time starts flying
+                    300
+
+                 else
+                    Effect.Playback.frameTime
+                )
+                { phase = Flowing rest, shown = Just first }
+                currentTest
+
+
+{-| How long to look at a step before we go on.
+-}
+restTime : Int -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Float
+restTime stepIndex currentTest =
+    case Array.get stepIndex currentTest.steps |> Maybe.map .eventType of
+        Just (UserInputEvent _) ->
+            if Array.get stepIndex currentTest.steps |> Maybe.andThen gestureInStep |> Maybe.map (\{ kind } -> kind == Moves || kind == HoldsDown) |> Maybe.withDefault False then
+                -- Don't let a drag fall apart into steps
+                80
+
+            else
+                600
+
+        Just (FrontendInitEvent _) ->
+            900
+
+        Just (CheckStateEvent _) ->
+            550
+
+        Just (CollapsableGroupStart _) ->
+            350
+
+        _ ->
+            if currentTest.showEveryStep then
+                200
+
+            else
+                500
+
+
+{-| An outline around what's about to be pressed.
+-}
+targetView : Float -> Bool -> ClientId -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Html msg
+targetView scale isActing clientId testView_ =
+    case SeqDict.get clientId testView_.pointers of
+        Just { stepIndex, target, wasHeld } ->
+            if isActing && not wasHeld && stepIndex == visibleStepIndex testView_ && isBeforeStep testView_ then
+                Html.span
+                    [ class "e2e-target"
+                    , Html.Attributes.style "left" (String.fromFloat (target.x * scale - 3) ++ "px")
+                    , Html.Attributes.style "top" (String.fromFloat (target.y * scale - 3) ++ "px")
+                    , Html.Attributes.style "width" (String.fromFloat (target.width * scale + 6) ++ "px")
+                    , Html.Attributes.style "height" (String.fromFloat (target.height * scale + 6) ++ "px")
+                    ]
+                    []
+
+            else
+                Html.text ""
+
+        Nothing ->
+            Html.text ""
+
+
+pointerView : Float -> Bool -> ClientId -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Html msg
+pointerView scale isActing clientId testView_ =
+    case SeqDict.get clientId testView_.pointers of
+        Just pointer ->
+            let
+                currentIndex : Int
+                currentIndex =
+                    visibleStepIndex testView_
+
+                gesture : Maybe GestureKind
+                gesture =
+                    if pointer.stepIndex == currentIndex then
+                        Array.get currentIndex testView_.steps |> Maybe.andThen gestureInStep |> Maybe.map .kind
+
+                    else
+                        Nothing
+
+                phase : Maybe Phase
+                phase =
+                    Maybe.map .phase testView_.playing
+
+                isDone : Bool
+                isDone =
+                    not (isBeforeStep testView_) || phase == Just Typing
+
+                hasRipple : Bool
+                hasRipple =
+                    isDone
+                        && (case gesture of
+                                Just Presses ->
+                                    True
+
+                                Just HoldsDown ->
+                                    True
+
+                                Just (Types _) ->
+                                    True
+
+                                _ ->
+                                    False
+                           )
+            in
+            Html.span
+                [ Html.Attributes.classList
+                    [ ( "e2e-pointer", True )
+                    , ( "e2e-is-idle", not isActing || pointer.stepIndex > currentIndex )
+                    , ( "e2e-is-down"
+                      , (phase == Just Pressing)
+                            || (if isDone || pointer.stepIndex /= currentIndex then
+                                    pointer.isHeld
+
+                                else
+                                    pointer.wasHeld
+                               )
+                      )
+                    ]
+                , Html.Attributes.style
+                    "transform"
+                    ("translate(" ++ String.fromFloat (pointer.x * scale) ++ "px, " ++ String.fromFloat (pointer.y * scale) ++ "px)")
+                , Html.Attributes.style "transition-duration" (String.fromInt (round pointer.glideTime) ++ "ms, 200ms")
+                , Html.Attributes.attribute "aria-hidden" "true"
+                ]
+                [ if hasRipple then
+                    Html.span [ class "e2e-ripple" ] []
+
+                  else
+                    Html.text ""
+                , Svg.svg
+                    [ Svg.Attributes.width "26", Svg.Attributes.height "26", Svg.Attributes.viewBox "0 0 26 26" ]
+                    [ Svg.path
+                        [ Svg.Attributes.d "M3 3 21.5 9.8 13.4 13.4 9.8 21.5Z"
+                        , Svg.Attributes.style "fill: var(--e2e-hand); stroke: #fff; stroke-width: 2; stroke-linejoin: round"
+                        ]
+                        []
+                    ]
+                , case gesture of
+                    Just (ShowsKey name) ->
+                        Html.span [ class "e2e-key" ] [ Html.text name ]
+
+                    _ ->
+                        Html.text ""
+                ]
+
+        Nothing ->
+            Html.text ""
 
 
 {-| -}
@@ -7531,7 +8246,13 @@ view (Model model) =
         ( Just (Ok tests), Just testView_ ) ->
             case List.filter (\test -> test.index == testView_.index) (testsWithGroups tests) of
                 { groups, instructions } :: _ ->
-                    { title = testView_.testName
+                    { title =
+                        if model.onlyClient == Nothing then
+                            testView_.testName
+
+                        else
+                            -- This is how the viewer around it knows which step is on the screen
+                            testView_.testName ++ " #" ++ String.fromInt testView_.stepIndex
                     , body =
                         case model.onlyClient of
                             Just { clientId } ->
@@ -8002,7 +8723,7 @@ refineElmValue value =
 
 blockArrowKeys : List (Html.Attribute (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel))
 blockArrowKeys =
-    [ Html.Events.preventDefaultOn "keydown" (decodeArrows |> Json.Decode.map (\_ -> ( NoOp, True )))
+    [ Html.Events.preventDefaultOn "keydown" (Json.Decode.oneOf [ decodeArrows, decodeSpace ] |> Json.Decode.map (\_ -> ( NoOp, True )))
     , Html.Attributes.tabindex -1
     ]
 
@@ -8308,9 +9029,36 @@ currentStepView stepIndex currentStep testView_ =
     Html.div
         [ class "e2e-now" ]
         [ Html.button
+            [ class "e2e-button e2e-play"
+            , Html.Attributes.title
+                (if testView_.playing /= Nothing then
+                    "Pause (space)"
+
+                 else if nextStep 1 testView_ == Nothing then
+                    "Play from the start (space)"
+
+                 else
+                    "Play from here (space)"
+                )
+            , Html.Events.onClick PressedPlay
+            ]
+            (if testView_.playing /= Nothing then
+                [ Icon.view 16 Icon.Pause, Html.span [] [ Html.text "Pause" ] ]
+
+             else
+                [ Icon.view 16 Icon.Play, Html.span [] [ Html.text "Play" ] ]
+            )
+        , Html.button
+            [ class "e2e-button e2e-speed"
+            , Html.Attributes.title "How fast it plays"
+            , Html.Attributes.attribute "aria-label" ("Speed: " ++ Effect.Playback.speedName testView_.speed)
+            , Html.Events.onClick PressedSpeed
+            ]
+            [ Html.text (Effect.Playback.speedName testView_.speed) ]
+        , Html.button
             [ class "e2e-button e2e-icon-button"
             , Html.Attributes.attribute "aria-label" "Previous step"
-            , Html.Attributes.title "Previous step (left arrow)"
+            , Html.Attributes.title "Previous step (left or up arrow)"
             , Html.Attributes.disabled (nextStep -1 testView_ == Nothing)
             , Html.Events.onClick (PressedArrowKey ArrowLeft)
             ]
@@ -8323,14 +9071,21 @@ currentStepView stepIndex currentStep testView_ =
         , Html.button
             [ class "e2e-button e2e-icon-button"
             , Html.Attributes.attribute "aria-label" "Next step"
-            , Html.Attributes.title "Next step (right arrow)"
+            , Html.Attributes.title "Next step (right or down arrow)"
             , Html.Attributes.disabled (nextStep 1 testView_ == Nothing)
             , Html.Events.onClick (PressedArrowKey ArrowRight)
             ]
             [ Icon.view 16 Icon.ChevronRight ]
         , Html.div
             [ class "e2e-now-text"
-            , Html.Attributes.attribute "role" "status"
+            , -- Reading out every step while it plays is more than anyone can listen to
+              Html.Attributes.attribute "aria-live"
+                (if testView_.playing == Nothing then
+                    "polite"
+
+                 else
+                    "off"
+                )
             , Html.Attributes.title (currentStep :: moreChecks |> List.map (.eventType >> eventLabel) |> String.join "\n")
             ]
             (List.map partView (stepText (headline stepIndex currentStep testView_))
@@ -8443,6 +9198,41 @@ nextStep direction testView_ =
             |> Maybe.map Tuple.first
 
 
+{-| The main step before or after this one, also when we're looking at every step.
+-}
+nextMainStep : Int -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Maybe Int
+nextMainStep direction testView_ =
+    let
+        precomputed : TestViewPrecomputed
+        precomputed =
+            testView_.precomputed
+
+        foldedRanges : List CollapsableRange
+        foldedRanges =
+            if testView_.showEveryStep then
+                mainStepRanges testView_.steps
+
+            else
+                precomputed.foldedRanges
+
+        stepIndex : Int
+        stepIndex =
+            visibleStepIndex testView_
+
+        mainStep : Int
+        mainStep =
+            foldedInto foldedRanges stepIndex
+    in
+    if direction < 0 && mainStep < stepIndex then
+        Just mainStep
+
+    else
+        neighbouringStep
+            direction
+            (mainStep + direction)
+            { testView_ | precomputed = { precomputed | foldedRanges = foldedRanges } }
+
+
 {-| With the main steps, what a step led to is folded into it. This is the last thing it led to, not counting what only happened after more than a second.
 -}
 effectStepIndex : Int -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Int
@@ -8498,11 +9288,14 @@ shownStepIndex testView_ =
     in
     case Array.get stepIndex testView_.steps of
         Just step ->
-            case shownMoment step testView_ of
-                Before ->
+            case ( Maybe.andThen .shown testView_.playing, shownMoment step testView_ ) of
+                ( Just shown, _ ) ->
+                    shown
+
+                ( Nothing, Before ) ->
                     stepIndex
 
-                After ->
+                ( Nothing, After ) ->
                     effectStepIndex stepIndex testView_
 
         Nothing ->
@@ -10213,7 +11006,7 @@ testView windowSize groups testView_ =
                     panelSizes windowSize currentStep.testErrors testView_
             in
             viewerContainer
-                [ toolbar groups currentStep testView_
+                [ toolbar groups shownStep testView_
                 , Html.div
                     [ Html.Attributes.classList [ ( "e2e-body", True ), ( "e2e-is-narrow", sizes.isNarrow ) ] ]
                     [ if sizes.stepsWidth > 0 then
@@ -10272,6 +11065,11 @@ panelSizes ( windowWidth, windowHeight ) errors testView_ =
         above : Int -> Int
         above errorHeight2 =
             barHeight * 2 + errorHeight2
+
+        -- There the current step has a second row, so there's room for what it says
+        aboveNarrow : Int -> Int
+        aboveNarrow errorHeight2 =
+            above errorHeight2 + 28
     in
     if windowWidth <= 760 then
         let
@@ -10297,10 +11095,10 @@ panelSizes ( windowWidth, windowHeight ) errors testView_ =
         , stage =
             ( windowWidth
             , if testView_.showSteps || testView_.showModel then
-                (windowHeight - above errorHeight2) * 11 // 20
+                (windowHeight - aboveNarrow errorHeight2) * 11 // 20
 
               else
-                windowHeight - above errorHeight2
+                windowHeight - aboveNarrow errorHeight2
             )
         }
 
@@ -10514,128 +11312,6 @@ modelPanel width testView_ =
         ]
 
 
-{-| Where the user pressed or moved, if that's what happened in this step.
--}
-cursorView : Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> List (Html msg)
-cursorView currentStep testView_ =
-    case currentStep.eventType of
-        UserInputEvent { inputType } ->
-            let
-                drawCursorWithOffset : HtmlId -> ( Float, Float ) -> List (Html msg)
-                drawCursorWithOffset htmlId ( offsetX, offsetY ) =
-                    case testView_.buttonCursor of
-                        Just buttonCursor ->
-                            if buttonCursor.htmlId == htmlId then
-                                [ drawCursor ( buttonCursor.x + offsetX, buttonCursor.y + offsetY ) ]
-
-                            else
-                                []
-
-                        Nothing ->
-                            []
-            in
-            case inputType of
-                UserPointerDownEvent htmlId offset ->
-                    drawCursorWithOffset htmlId offset
-
-                UserClicksButton htmlId ->
-                    case testView_.buttonCursor of
-                        Just buttonCursor ->
-                            if buttonCursor.htmlId == htmlId then
-                                [ drawCursor
-                                    ( buttonCursor.x + buttonCursor.width / 2
-                                    , buttonCursor.y + buttonCursor.height / 2
-                                    )
-                                ]
-
-                            else
-                                []
-
-                        Nothing ->
-                            []
-
-                UserInputsText _ _ ->
-                    []
-
-                UserPressesKey _ _ _ ->
-                    []
-
-                UserClicksLink _ ->
-                    []
-
-                UserResizesWindow _ ->
-                    []
-
-                UserPointerUpEvent htmlId offset ->
-                    drawCursorWithOffset htmlId offset
-
-                UserPointerEnterEvent htmlId offset ->
-                    drawCursorWithOffset htmlId offset
-
-                UserPointerLeaveEvent htmlId offset ->
-                    drawCursorWithOffset htmlId offset
-
-                UserPointerOutEvent htmlId offset ->
-                    drawCursorWithOffset htmlId offset
-
-                UserPointerMoveEvent htmlId offset ->
-                    drawCursorWithOffset htmlId offset
-
-                UserPointerOverEvent htmlId offset ->
-                    drawCursorWithOffset htmlId offset
-
-                UserPointerCancelEvent htmlId offset ->
-                    drawCursorWithOffset htmlId offset
-
-                UserTouchCancelEvent _ _ ->
-                    []
-
-                UserTouchStartEvent _ _ ->
-                    []
-
-                UserTouchEndEvent _ _ ->
-                    []
-
-                UserTouchMoveEvent _ _ ->
-                    []
-
-                UserMouseEnterEvent htmlId offset ->
-                    drawCursorWithOffset htmlId offset
-
-                UserMouseLeaveEvent htmlId offset ->
-                    drawCursorWithOffset htmlId offset
-
-                UserMouseOutEvent htmlId offset ->
-                    drawCursorWithOffset htmlId offset
-
-                UserMouseMoveEvent htmlId offset ->
-                    drawCursorWithOffset htmlId offset
-
-                UserMouseOverEvent htmlId offset ->
-                    drawCursorWithOffset htmlId offset
-
-                UserMouseUpEvent htmlId offset ->
-                    drawCursorWithOffset htmlId offset
-
-                UserMouseDownEvent htmlId offset ->
-                    drawCursorWithOffset htmlId offset
-
-                UserFocusEvent _ ->
-                    []
-
-                UserBlurEvent _ ->
-                    []
-
-                UserWheelEvent _ ->
-                    []
-
-                UserCustomEvent _ _ _ ->
-                    []
-
-        _ ->
-            []
-
-
 {-| A single client, filling the whole window. Used in the iframes of clientsView.
 -}
 onlyClientView :
@@ -10648,13 +11324,7 @@ onlyClientView clientId instructions testView_ =
         Just step ->
             case SeqDict.get clientId step.frontends of
                 Just frontend ->
-                    ((getState instructions).frontendApp.view frontend.model |> .body |> List.map (Html.map (\_ -> NoOp)))
-                        ++ (if eventTypeToTimelineType step.eventType == FrontendTimeline clientId then
-                                cursorView step testView_
-
-                            else
-                                []
-                           )
+                    (getState instructions).frontendApp.view frontend.model |> .body |> List.map (Html.map (\_ -> NoOp))
 
                 Nothing ->
                     []
@@ -10790,7 +11460,9 @@ clientsView ( width, height ) shownStep activeTimeline testView_ =
     else
         Html.Keyed.node
             "div"
-            [ class "e2e-stage", Html.Attributes.style "height" (px height) ]
+            [ Html.Attributes.classList [ ( "e2e-stage", True ), ( "e2e-is-playing", testView_.playing /= Nothing ) ]
+            , Html.Attributes.style "height" (px height)
+            ]
             (List.map2
                 (\client { x, y } ->
                     ( String.fromInt testView_.index ++ " " ++ Effect.Lamdera.clientIdToString client.clientId
@@ -10896,6 +11568,8 @@ clientView scale x y hasOthers isActing client testView_ =
                     )
                 ]
                 []
+            , targetView scale isActing client.clientId testView_
+            , pointerView scale isActing client.clientId testView_
             ]
         ]
 
@@ -10979,31 +11653,6 @@ chunksOf size list =
 
     else
         List.take (max 1 size) list :: chunksOf size (List.drop (max 1 size) list)
-
-
-drawCursor : PointerEvent -> Html msg
-drawCursor ( x, y ) =
-    Svg.svg
-        [ Svg.Attributes.width "20"
-        , Html.Attributes.style "left" (String.fromFloat x ++ "px")
-        , Html.Attributes.style "top" (String.fromFloat y ++ "px")
-        , Html.Attributes.style "position" "absolute"
-        , Svg.Attributes.viewBox "10 10 240 260"
-        , Html.Attributes.style "pointer-events" "none"
-        ]
-        [ Svg.path
-            [ Svg.Attributes.fill "black"
-            , Svg.Attributes.stroke "black"
-            , Svg.Attributes.strokeWidth "30"
-            , Svg.Attributes.d "M224.15,179.17l-46.83-46.82,37.93-13.51.76-.3a20,20,0,0,0-1.76-37.27L54.16,29A20,20,0,0,0,29,54.16L81.27,214.24A20,20,0,0,0,118.54,216c.11-.25.21-.5.3-.76l13.51-37.92,46.83,46.82a20,20,0,0,0,28.28,0l16.69-16.68A20,20,0,0,0,224.15,179.17Zm-30.83,25.17-48.48-48.48A20,20,0,0,0,130.7,150a20.66,20.66,0,0,0-3.74.35A20,20,0,0,0,112.35,162c-.11.25-.21.5-.3.76L100.4,195.5,54.29,54.29l141.21,46.1-32.71,11.66c-.26.09-.51.19-.76.3a20,20,0,0,0-6.17,32.48h0l48.49,48.48Z"
-            ]
-            []
-        , Svg.path
-            [ Svg.Attributes.fill "white"
-            , Svg.Attributes.d "M224.15,179.17l-46.83-46.82,37.93-13.51.76-.3a20,20,0,0,0-1.76-37.27L54.16,29A20,20,0,0,0,29,54.16L81.27,214.24A20,20,0,0,0,118.54,216c.11-.25.21-.5.3-.76l13.51-37.92,46.83,46.82a20,20,0,0,0,28.28,0l16.69-16.68A20,20,0,0,0,224.15,179.17Zm-30.83,25.17-48.48-48.48A20,20,0,0,0,130.7,150a20.66,20.66,0,0,0-3.74.35A20,20,0,0,0,112.35,162c-.11.25-.21.5-.3.76L100.4,195.5,54.29,54.29l141.21,46.1-32.71,11.66c-.26.09-.51.19-.76.3a20,20,0,0,0-6.17,32.48h0l48.49,48.48Z"
-            ]
-            []
-        ]
 
 
 elapsedTimeView : Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Html msg
@@ -11261,7 +11910,7 @@ viewerSubscriptions :
     -> Sub (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
 viewerSubscriptions _ =
     Sub.batch
-        [ Browser.Events.onKeyDown (Json.Decode.oneOf [ decodeArrows, decodeShortcuts ])
+        [ Browser.Events.onKeyDown (Json.Decode.oneOf [ decodeArrows, decodeShortcuts, decodeSpace ])
         , Browser.Events.onResize GotWindowSize
         ]
 
@@ -11269,14 +11918,23 @@ viewerSubscriptions _ =
 {-| -}
 decodeArrows : Json.Decode.Decoder (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
 decodeArrows =
-    Json.Decode.field "key" Json.Decode.string
+    Json.Decode.map2
+        Tuple.pair
+        (Json.Decode.field "key" Json.Decode.string)
+        (Json.Decode.field "shiftKey" Json.Decode.bool)
         |> Json.Decode.andThen
-            (\key ->
+            (\( key, isShiftHeld ) ->
                 if key == "ArrowLeft" then
                     PressedArrowKey ArrowLeft |> Json.Decode.succeed
 
                 else if key == "ArrowRight" then
                     PressedArrowKey ArrowRight |> Json.Decode.succeed
+
+                else if key == "ArrowUp" && not isShiftHeld then
+                    PressedMainStep -1 |> Json.Decode.succeed
+
+                else if key == "ArrowDown" && not isShiftHeld then
+                    PressedMainStep 1 |> Json.Decode.succeed
 
                 else if key == "ArrowUp" then
                     PressedArrowKey ArrowUp |> Json.Decode.succeed
@@ -11299,7 +11957,7 @@ decodeShortcuts =
             else if key == "Escape" then
                 Json.Decode.succeed PressedEscape
 
-            else if List.member key [ "s", "t", "m", "e", "b" ] then
+            else if List.member key [ "s", "t", "m", "e", "b", "p" ] then
                 Json.Decode.succeed (PressedShortcut key)
 
             else
@@ -11310,6 +11968,25 @@ decodeShortcuts =
         (Json.Decode.field "metaKey" Json.Decode.bool)
         (Json.Decode.field "altKey" Json.Decode.bool)
         |> Json.Decode.andThen identity
+
+
+{-| The space bar plays and pauses, unless it's pressing the button that has the focus. In the step list it always does, so you can click a step and play from there.
+-}
+decodeSpace : Json.Decode.Decoder (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+decodeSpace =
+    Json.Decode.map3
+        (\key tag id -> key == " " && (not (List.member tag [ "BUTTON", "INPUT" ]) || String.startsWith (stepRowId 0 |> String.dropRight 1) id))
+        (Json.Decode.field "key" Json.Decode.string)
+        (Json.Decode.at [ "target", "tagName" ] Json.Decode.string)
+        (Json.Decode.at [ "target", "id" ] Json.Decode.string)
+        |> Json.Decode.andThen
+            (\isPlay ->
+                if isPlay then
+                    Json.Decode.succeed (PressedShortcut " ")
+
+                else
+                    Json.Decode.fail ""
+            )
 
 
 {-| -}

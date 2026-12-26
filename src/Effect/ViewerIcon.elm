@@ -35,6 +35,8 @@ type Icon
     | Braces
     | Grid
     | Search
+    | Play
+    | Pause
     | Dot
 
 
@@ -132,6 +134,12 @@ shapes icon =
         Search ->
             [ circle 7 7 4.3, path "M10.2 10.2 13.5 13.5" ]
 
+        Play ->
+            [ filled "M5 3.2V12.8L12.8 8Z" ]
+
+        Pause ->
+            [ filled "M4.5 3.5H6V12.5H4.5ZM10 3.5H11.5V12.5H10Z" ]
+
         Dot ->
             [ Svg.circle [ Svg.Attributes.cx "8", Svg.Attributes.cy "8", Svg.Attributes.r "2.2", Svg.Attributes.fill "currentColor", Svg.Attributes.stroke "none" ] [] ]
 
@@ -139,6 +147,11 @@ shapes icon =
 path : String -> Svg msg
 path d =
     Svg.path [ Svg.Attributes.d d ] []
+
+
+filled : String -> Svg msg
+filled d =
+    Svg.path [ Svg.Attributes.d d, Svg.Attributes.fill "currentColor" ] []
 
 
 circle : Float -> Float -> Float -> Svg msg

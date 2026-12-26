@@ -30,6 +30,7 @@ body { margin: 0; }
     --e2e-pass: #86efac;
     --e2e-fail: #ff9c94;
     --e2e-fail-back: #3b1f24;
+    --e2e-hand: #f26430;
     position: fixed;
     inset: 0;
     z-index: 9999;
@@ -223,6 +224,74 @@ body { margin: 0; }
 .e2e-viewer .e2e-screen iframe { display: block; border: 0; transform-origin: 0 0; pointer-events: none; }
 .e2e-viewer .e2e-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; height: 100%; padding: 24px; color: var(--e2e-soft); text-align: center; }
 
+/* Play */
+.e2e-viewer .e2e-play { width: 82px; background: var(--e2e-raised); color: var(--e2e-text); }
+.e2e-viewer .e2e-play:hover { background: var(--e2e-line); }
+.e2e-viewer .e2e-speed { width: 36px; padding: 0; justify-content: center; font-variant-numeric: tabular-nums; }
+
+/* The pointer, which is the same size however small the screens are */
+.e2e-viewer .e2e-client.e2e-is-acting .e2e-screen { transition: box-shadow 250ms; }
+.e2e-viewer .e2e-is-playing .e2e-client.e2e-is-acting .e2e-screen { box-shadow: 0 0 0 2px var(--e2e-hand), 0 0 28px 2px rgb(242 100 48 / 0.5); }
+.e2e-viewer .e2e-is-playing .e2e-client.e2e-is-acting .e2e-client-name b { color: #ff9d78; }
+.e2e-viewer .e2e-target {
+    position: absolute;
+    border: 2px solid var(--e2e-hand);
+    border-radius: 7px;
+    box-shadow: 0 0 0 1px rgb(255 255 255 / 0.85);
+    pointer-events: none;
+    animation: e2e-appear 180ms ease-out;
+}
+.e2e-viewer .e2e-pointer {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 0;
+    height: 0;
+    pointer-events: none;
+    transition-property: transform, opacity;
+    transition-timing-function: cubic-bezier(0.35, 0, 0.15, 1);
+    animation: e2e-appear 180ms ease-out;
+}
+.e2e-viewer .e2e-pointer.e2e-is-idle { opacity: 0; }
+.e2e-viewer .e2e-pointer svg {
+    position: absolute;
+    top: -3px;
+    left: -3px;
+    overflow: visible;
+    filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.45));
+    transform-origin: 3px 3px;
+    transition: transform 110ms ease-out;
+}
+.e2e-viewer .e2e-pointer.e2e-is-down svg { transform: scale(0.8); }
+.e2e-viewer .e2e-ripple {
+    position: absolute;
+    top: -22px;
+    left: -22px;
+    width: 44px;
+    height: 44px;
+    border: 3px solid var(--e2e-hand);
+    border-radius: 50%;
+    background: rgb(242 100 48 / 0.3);
+    opacity: 0;
+    animation: e2e-ripple 480ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.e2e-viewer .e2e-key {
+    position: absolute;
+    top: 20px;
+    left: 16px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--e2e-hand);
+    box-shadow: 0 0 0 1.5px #fff, 0 2px 6px rgb(0 0 0 / 0.4);
+    color: #1c0d06;
+    font-weight: 600;
+    white-space: nowrap;
+}
+.e2e-viewer .e2e-pointer.e2e-is-down .e2e-key { transform: translateY(1px); box-shadow: 0 0 0 1.5px #fff; }
+@keyframes e2e-appear { from { opacity: 0; } }
+@keyframes e2e-ripple { from { opacity: 1; transform: scale(0.2); } 60% { opacity: 0.7; } to { opacity: 0; transform: scale(1); } }
+@keyframes e2e-ripple-still { from, 60% { opacity: 1; } to { opacity: 0; } }
+
 /* Model */
 .e2e-viewer .e2e-model { flex: 1; min-height: 0; overflow: auto; padding: 10px 12px 24px; font: 12px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; white-space: pre; }
 .e2e-viewer .e2e-model-note { flex: none; padding: 8px 12px; border-bottom: 1px solid var(--e2e-line); color: var(--e2e-soft); }
@@ -307,10 +376,18 @@ body { margin: 0; }
     .e2e-viewer .e2e-choice .e2e-button { height: 32px; }
     .e2e-viewer .e2e-icon-button, .e2e-viewer .e2e-toggles .e2e-button { width: 36px; }
     .e2e-viewer .e2e-step { min-height: 40px; }
+    .e2e-viewer .e2e-now { flex-wrap: wrap; align-content: center; gap: 2px 4px; height: 72px; }
+    .e2e-viewer .e2e-play { position: relative; width: 40px; padding: 0; justify-content: center; }
+    .e2e-viewer .e2e-play span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    .e2e-viewer .e2e-now .e2e-button { height: 32px; }
+    .e2e-viewer .e2e-now .e2e-choice .e2e-button { height: 28px; }
+    .e2e-viewer .e2e-now-text { order: 1; flex: 0 0 100%; padding: 0 4px; line-height: 24px; }
+    .e2e-viewer .e2e-now .e2e-choice { margin-left: auto; }
     .e2e-viewer .e2e-search { height: 36px; }
     .e2e-viewer .e2e-search input { font-size: 16px; }
 }
 @media (prefers-reduced-motion: reduce) {
     .e2e-viewer * { transition: none !important; }
+    .e2e-viewer .e2e-ripple { animation: e2e-ripple-still 480ms linear; }
 }
 """
