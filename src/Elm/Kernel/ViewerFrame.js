@@ -118,7 +118,7 @@ var _ViewerFrame_locate = F5(function(id, step, kind, value, toRect)
             if (!foundAt)
             {
                 foundAt = now;
-                _ViewerFrame_reveal(element);
+                if (kind !== 'still') { _ViewerFrame_reveal(element); }
             }
 
             var rect = element.getBoundingClientRect();

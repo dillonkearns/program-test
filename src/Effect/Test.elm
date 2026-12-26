@@ -1,6 +1,7 @@
 module Effect.Test exposing
     ( start, testGroup, Config, connectFrontend, FrontendApp, BackendApp, HttpRequest, HttpResponse(..), RequestedBy(..), PortToJs, PortToJsBytes, FileData, FileUpload(..), MultipleFilesUpload(..), uploadBytesFile, uploadStringFile, Data, FileContents(..)
     , FrontendActions, backendUpdate, fastForward, group, collapsableGroup, andThen, websocketSendString, websocketClose, WebsocketState, EndToEndTest, Action, HttpBody(..), HttpPart(..), DelayInMs, KeyEvent, KeyOptions(..), PointerEvent, PointerOptions(..)
+    , explain, caption, beside, NotePosition
     , checkState, checkBackend, toTest, toSnapshots, toTimeline, Timeline, TimelineStep, TimelineFrontend
     , fakeNavigationKey, viewer, Msg, Model, viewerWith, ViewerWith, startViewer, addStringFile, addStringFiles, addBytesFile, addBytesFiles, addTexture, addTextureWithOptions, addTextures, addTexturesWithOptions
     , startHeadless, HeadlessMsg, getTestResults
@@ -19,6 +20,11 @@ module Effect.Test exposing
 ## Control the tests
 
 @docs FrontendActions, backendUpdate, fastForward, group, collapsableGroup, andThen, websocketSendString, websocketClose, WebsocketState, EndToEndTest, Action, HttpBody, HttpPart, DelayInMs, KeyEvent, KeyOptions, PointerEvent, PointerOptions
+
+
+## Explain the test
+
+@docs explain, caption, beside, NotePosition
 
 
 ## Check the current state
@@ -69,6 +75,7 @@ import Effect.Command exposing (BackendOnly, FrontendOnly)
 import Effect.Http
 import Effect.Internal exposing (Command(..), File, NavigationKey(..), Task(..))
 import Effect.Lamdera exposing (ClientId, SessionId)
+import Effect.Note
 import Effect.Playback
 import Effect.Snapshot exposing (Snapshot)
 import Effect.StepText exposing (Part(..))
@@ -918,7 +925,7 @@ toTest endToEndTestGroup =
                     in
                     case state.testErrors of
                         firstError :: _ ->
-                            testErrorToString firstError |> Expect.fail
+                            firstErrorToString firstError state |> Expect.fail
 
                         [] ->
                             let
@@ -1126,7 +1133,7 @@ toTimelineHelper path endToEndTest =
                                     eventToTimelineStep (Set.member index mainSteps) groups event
                             in
                             case event.eventType of
-                                CollapsableGroupStart name ->
+                                CollapsableGroupStart name _ ->
                                     ( index + 1, name :: openGroups, step (name :: openGroups) :: steps )
 
                                 CollapsableGroupEnd _ ->
@@ -2136,12 +2143,108 @@ collapsableGroup name list =
     Action
         (AndThen
             (\state ->
-                addEvent (CollapsableGroupStart name) Nothing state
+                addEvent (CollapsableGroupStart name Nothing) Nothing state
                     |> Start
                     |> foldList (List.map (\(Action a) -> a) list)
                     |> NextStep (addEvent (CollapsableGroupEnd name) Nothing)
             )
         )
+
+
+{-| Say why a set of steps is there. The [viewer](#viewer) shows it as a note while those steps play, and as a chapter in the list of steps. If one of them fails, the note is part of the error message, so you know what it was that broke.
+
+    Effect.Test.explain
+        { title = "Sam guesses out loud"
+        , why = "Everyone can see the guess move, but only Dillon knows if it's close."
+        , at = Effect.Test.beside sam.clientId (Dom.id "depth")
+        }
+        [ sam.click 100 (Dom.id "deeper")
+        , maya.checkView 100 (Test.Html.Query.has [ Test.Html.Selector.text "51 m" ])
+        ]
+
+Use this sparingly. The steps already say what happens, so a note that repeats them ("Sam clicks deeper") is only in the way. It's for the motivation, when that isn't obvious: a rule of your app, a bug that came back, or something that must not be on the screen. Most tests don't need any, and more than a few in one test are hard to follow. To only organize steps, use [`collapsableGroup`](#collapsableGroup).
+
+-}
+explain :
+    { title : String, why : String, at : NotePosition }
+    -> List (Action toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+    -> Action toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+explain { title, why, at } list =
+    Action
+        (AndThen
+            (\state ->
+                addEvent (CollapsableGroupStart title (Just { title = title, why = why, at = at })) Nothing state
+                    |> Start
+                    |> foldList (List.map (\(Action a) -> a) list)
+                    |> NextStep (addEvent (CollapsableGroupEnd title) Nothing)
+            )
+        )
+
+
+{-| Where the note from [`explain`](#explain) goes.
+-}
+type NotePosition
+    = Caption
+    | Beside ClientId HtmlId
+
+
+{-| Underneath the screens, for something that's about all of them.
+-}
+caption : NotePosition
+caption =
+    Caption
+
+
+{-| Close to an element on someone's screen, with an arrow to it. The note stays out of the way of whatever gets clicked, and if the element isn't there the note is a [`caption`](#caption).
+-}
+beside : ClientId -> HtmlId -> NotePosition
+beside =
+    Beside
+
+
+type alias Explanation =
+    { title : String, why : String, at : NotePosition }
+
+
+{-| What was being explained when something went wrong for the first time, starting with the big picture.
+-}
+explanationsAtError : Array (Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel) -> List Explanation
+explanationsAtError history =
+    Array.foldl
+        (\event state ->
+            if state.isDone then
+                state
+
+            else
+                let
+                    open : List (Maybe Explanation)
+                    open =
+                        case event.eventType of
+                            CollapsableGroupStart _ explanation ->
+                                explanation :: state.open
+
+                            CollapsableGroupEnd _ ->
+                                List.drop 1 state.open
+
+                            _ ->
+                                state.open
+                in
+                { open = open, isDone = not (List.isEmpty event.testErrors) }
+        )
+        { open = [], isDone = False }
+        history
+        |> .open
+        |> List.filterMap identity
+        |> List.reverse
+
+
+firstErrorToString : TestError -> State toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> String
+firstErrorToString error state =
+    List.map
+        (\{ title, why } -> String.join "\n" (List.filter (\text -> text /= "") [ title, why ]) ++ "\n\n")
+        (explanationsAtError state.history)
+        ++ [ testErrorToString error ]
+        |> String.concat
 
 
 {-| -}
@@ -2509,7 +2612,7 @@ type EventType toBackend frontendMsg frontendModel toFrontend backendMsg backend
     | NavigateBack ClientId
     | NavigateForward ClientId
     | SetLatency ClientId Latency
-    | CollapsableGroupStart String
+    | CollapsableGroupStart String (Maybe Explanation)
     | CollapsableGroupEnd String
     | WebsocketSendStringEvent (Maybe ClientId) Websocket.Connection String
     | WebsocketCloseEvent (Maybe ClientId) Websocket.Connection Effect.Websocket.CloseEventCode String
@@ -5490,6 +5593,7 @@ type alias TestView toBackend frontendMsg frontendModel toFrontend backendMsg ba
       collapsedGroups : SeqSet Int
     , -- Where each person last clicked or typed
       pointers : SeqDict ClientId Pointer
+    , noteSeen : Maybe NoteSeen
     , playing : Maybe Playing
     , speed : Float
     , -- Goes up every time playback waits for something, so we know which one to listen to
@@ -5504,9 +5608,22 @@ type alias TestViewPrecomputed =
     { collapsableGroupRanges : List CollapsableRange
     , timelines : Array CurrentTimeline
     , timelineNames : SeqDict CurrentTimeline String
+    , notes : List Note
     , foldedRanges : List CollapsableRange
     , stepNumbers : Array Int
     }
+
+
+{-| An explanation, and the steps that it's about.
+-}
+type alias Note =
+    { startIndex : Int, endIndex : Int, title : String, why : String, at : NotePosition }
+
+
+{-| Where the element is that the current note is about, in pixels of the client's own window. The note is placed by where it was `first`, and the arrow goes to where it is now, so that the note itself doesn't move around. `avoid` is everything that has been pressed since the note showed up.
+-}
+type alias NoteSeen =
+    { startIndex : Int, first : Maybe Rect, latest : Maybe Rect, avoid : List ( ClientId, Rect ) }
 
 
 type alias CollapsableRange =
@@ -5589,6 +5706,7 @@ type Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
     | PressedPlay
     | PressedSpeed
     | PlaybackContinues Int
+    | GotNoteTarget { testIndex : Int, noteIndex : Int, stepIndex : Int } (Result () Rect)
     | GotTarget { testIndex : Int, stepIndex : Int, clientId : ClientId } (Result () Rect)
 
 
@@ -5738,7 +5856,7 @@ viewTest test index settings (Model model) =
             Array.foldl
                 (\event ( index2, stack, groups ) ->
                     case event.eventType of
-                        CollapsableGroupStart _ ->
+                        CollapsableGroupStart _ _ ->
                             ( index2 + 1, index2 :: stack, groups )
 
                         CollapsableGroupEnd name ->
@@ -5755,6 +5873,19 @@ viewTest test index settings (Model model) =
                 ( 0, [], [] )
                 state.history
                 |> (\( _, _, groups ) -> groups)
+
+        notes : List Note
+        notes =
+            List.filterMap
+                (\{ startIndex, endIndex } ->
+                    case Array.get startIndex state.history |> Maybe.map .eventType of
+                        Just (CollapsableGroupStart _ (Just { title, why, at })) ->
+                            Just { startIndex = startIndex, endIndex = endIndex, title = title, why = why, at = at }
+
+                        _ ->
+                            Nothing
+                )
+                collapsableGroupRanges
 
         expandedCollapsableGroups3 : SeqDict String (Nonempty Bool)
         expandedCollapsableGroups3 =
@@ -5785,6 +5916,7 @@ viewTest test index settings (Model model) =
                 { timelines = timelines
                 , timelineNames = timelineNames timelines state.history
                 , collapsableGroupRanges = collapsableGroupRanges
+                , notes = notes
                 , foldedRanges = foldedRanges
                 , stepNumbers = stepNumbers foldedRanges state.history
                 }
@@ -5818,7 +5950,14 @@ viewTest test index settings (Model model) =
                                 )
 
                             Nothing ->
-                                ( expanded, SeqSet.insert range.startIndex set )
+                                ( expanded
+                                , if List.any (\note -> note.startIndex == range.startIndex) notes then
+                                    -- You'd miss what it explains
+                                    set
+
+                                  else
+                                    SeqSet.insert range.startIndex set
+                                )
                     )
                     ( expandedCollapsableGroups3, SeqSet.empty )
                     collapsableGroupRanges
@@ -5833,6 +5972,7 @@ viewTest test index settings (Model model) =
                         )
             , collapsedFields = SeqDict.empty
             , pointers = SeqDict.empty
+            , noteSeen = Nothing
             , playing = Nothing
             , speed = 1
             , playbackTurn = 0
@@ -5931,11 +6071,22 @@ lookForTarget (Model before) (Model after) =
     in
     case ( after.onlyClient, after.currentTest ) of
         ( Nothing, Just currentTest ) ->
-            if isBeforeStep currentTest && isNew currentTest then
-                locateTarget currentTest
+            Cmd.batch
+                [ if isBeforeStep currentTest && isNew currentTest then
+                    locateTarget currentTest
 
-            else
-                Cmd.none
+                  else
+                    Cmd.none
+                , if
+                    (Maybe.map .index before.currentTest /= Just currentTest.index)
+                        || (Maybe.map shownStepIndex before.currentTest /= Just (shownStepIndex currentTest))
+                        || (Maybe.andThen currentNote before.currentTest /= currentNote currentTest)
+                  then
+                    locateNote currentTest
+
+                  else
+                    Cmd.none
+                ]
 
         _ ->
             Cmd.none
@@ -5955,6 +6106,143 @@ locateTarget currentTest =
 
         Nothing ->
             Cmd.none
+
+
+{-| The innermost explanation that the current step is in.
+-}
+currentNote : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Maybe Note
+currentNote currentTest =
+    let
+        stepIndex : Int
+        stepIndex =
+            visibleStepIndex currentTest
+    in
+    List.filter (\note -> note.startIndex <= stepIndex && stepIndex <= note.endIndex) currentTest.precomputed.notes
+        |> List.sortBy (\note -> negate note.startIndex)
+        |> List.head
+
+
+{-| What we know about the current note, unless that's about another note.
+-}
+noteSeenNow : Note -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Maybe NoteSeen
+noteSeenNow note currentTest =
+    case currentTest.noteSeen of
+        Just seen ->
+            if seen.startIndex == note.startIndex then
+                Just seen
+
+            else
+                Nothing
+
+        Nothing ->
+            Nothing
+
+
+{-| See where the element is that the current note is about. The pointer goes first: what's about to be pressed has to be on the screen.
+-}
+locateNote : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Cmd (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+locateNote currentTest =
+    case currentNote currentTest of
+        Just note ->
+            case note.at of
+                Beside clientId htmlId ->
+                    let
+                        shownIndex : Int
+                        shownIndex =
+                            shownStepIndex currentTest
+                    in
+                    Effect.ViewerFrame.locate
+                        { iframeId = frameId clientId, stepIndex = shownIndex }
+                        (if isBeforeStep currentTest || (noteSeenNow note currentTest |> Maybe.andThen .first) /= Nothing then
+                            Unmoved (Effect.Browser.Dom.idToString htmlId)
+
+                         else
+                            Element (Effect.Browser.Dom.idToString htmlId)
+                        )
+                        |> Task.attempt (GotNoteTarget { testIndex = currentTest.index, noteIndex = note.startIndex, stepIndex = shownIndex })
+
+                Caption ->
+                    Cmd.none
+
+        Nothing ->
+            Cmd.none
+
+
+gotNoteTarget : Maybe Rect -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+gotNoteTarget maybeRect currentTest =
+    case currentNote currentTest of
+        Just note ->
+            let
+                onScreen : Maybe Rect
+                onScreen =
+                    case ( maybeRect, note.at ) of
+                        ( Just rect, Beside clientId _ ) ->
+                            Array.get (shownStepIndex currentTest) currentTest.steps
+                                |> Maybe.andThen (\step -> SeqDict.get clientId step.frontends)
+                                |> Maybe.andThen (\{ windowSize } -> cropTo windowSize rect)
+
+                        _ ->
+                            Nothing
+
+                seen : NoteSeen
+                seen =
+                    noteSeenNow note currentTest
+                        |> Maybe.withDefault { startIndex = note.startIndex, first = Nothing, latest = Nothing, avoid = [] }
+            in
+            { currentTest
+                | noteSeen =
+                    Just
+                        { seen
+                            | first =
+                                if seen.first == Nothing then
+                                    onScreen
+
+                                else
+                                    seen.first
+                            , latest = onScreen
+                        }
+            }
+
+        Nothing ->
+            currentTest
+
+
+isBesideClient : ClientId -> NotePosition -> Bool
+isBesideClient clientId position =
+    case position of
+        Beside clientId2 _ ->
+            clientId == clientId2
+
+        Caption ->
+            False
+
+
+{-| The part of it that's on the screen.
+-}
+cropTo : { width : Int, height : Int } -> Rect -> Maybe Rect
+cropTo window rect =
+    let
+        x : Float
+        x =
+            max 0 rect.x
+
+        y : Float
+        y =
+            max 0 rect.y
+
+        width : Float
+        width =
+            min (toFloat window.width) (rect.x + rect.width) - x
+
+        height : Float
+        height =
+            min (toFloat window.height) (rect.y + rect.height) - y
+    in
+    if width > 0 && height > 0 then
+        Just { x = x, y = y, width = width, height = height }
+
+    else
+        Nothing
 
 
 isLookingForTarget : TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Bool
@@ -6241,6 +6529,23 @@ updateHelper config msg (Model model) =
                 )
                 (Model model)
 
+        GotNoteTarget { testIndex, noteIndex, stepIndex } result ->
+            updateCurrentTest
+                (\currentTest ->
+                    ( if
+                        (currentTest.index == testIndex)
+                            && (Maybe.map .startIndex (currentNote currentTest) == Just noteIndex)
+                            && (shownStepIndex currentTest == stepIndex)
+                      then
+                        gotNoteTarget (Result.toMaybe result) currentTest
+
+                      else
+                        currentTest
+                    , Cmd.none
+                    )
+                )
+                (Model model)
+
         PressedMainStep direction ->
             updateCurrentTest
                 (\currentTest ->
@@ -6283,6 +6588,11 @@ updateHelper config msg (Model model) =
                         [ moveFrame (shownStepIndex currentTest) clientId
                         , if isBeforeStep currentTest && actingClient currentTest == Just clientId then
                             locateTarget currentTest
+
+                          else
+                            Cmd.none
+                        , if Maybe.map .at (currentNote currentTest) |> Maybe.map (isBesideClient clientId) |> Maybe.withDefault False then
+                            locateNote currentTest
 
                           else
                             Cmd.none
@@ -7281,6 +7591,22 @@ gotTarget windowWidth clientId maybeRect currentTest =
                                 clientId
                                 { stepIndex = stepIndex, x = x, y = y, target = rect, glideTime = glideTime, wasHeld = wasHeld, isHeld = isHeld }
                                 currentTest.pointers
+                        , noteSeen =
+                            Maybe.map
+                                (\note ->
+                                    let
+                                        seen : NoteSeen
+                                        seen =
+                                            noteSeenNow note currentTest
+                                                |> Maybe.withDefault { startIndex = note.startIndex, first = Nothing, latest = Nothing, avoid = [] }
+                                    in
+                                    if List.member ( clientId, rect ) seen.avoid then
+                                        seen
+
+                                    else
+                                        { seen | avoid = ( clientId, rect ) :: seen.avoid }
+                                )
+                                (currentNote currentTest)
                     }
             in
             if isLooking then
@@ -7534,7 +7860,10 @@ restTime stepIndex currentTest =
         Just (CheckStateEvent _) ->
             550
 
-        Just (CollapsableGroupStart _) ->
+        Just (CollapsableGroupStart _ (Just explanation)) ->
+            Effect.Note.readingTime explanation
+
+        Just (CollapsableGroupStart _ Nothing) ->
             350
 
         _ ->
@@ -7813,7 +8142,7 @@ eventTypeToTimelineType eventType =
         SetLatency clientId _ ->
             FrontendTimeline clientId
 
-        CollapsableGroupStart _ ->
+        CollapsableGroupStart _ _ ->
             BackendTimeline
 
         CollapsableGroupEnd _ ->
@@ -7891,7 +8220,7 @@ isSkippable eventType =
         SetLatency _ _ ->
             True
 
-        CollapsableGroupStart _ ->
+        CollapsableGroupStart _ _ ->
             True
 
         CollapsableGroupEnd _ ->
@@ -8186,7 +8515,7 @@ checkCachedElmValueHelper event state =
                 SetLatency _ _ ->
                     Nothing
 
-                CollapsableGroupStart _ ->
+                CollapsableGroupStart _ _ ->
                     Nothing
 
                 CollapsableGroupEnd _ ->
@@ -8947,8 +9276,11 @@ eventLabel eventType =
                 ++ String.fromFloat toFrontendLatency
                 ++ "ms"
 
-        CollapsableGroupStart name ->
+        CollapsableGroupStart name Nothing ->
             "Collapsable group start: " ++ name
+
+        CollapsableGroupStart title (Just { why }) ->
+            "Explain: " ++ String.join ". " (List.filter (\text -> text /= "") [ title, why ])
 
         CollapsableGroupEnd name ->
             "Collapsable group end: " ++ name
@@ -9368,7 +9700,7 @@ stepNumbers foldedRanges steps =
 isGroupEdge : EventType toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Bool
 isGroupEdge eventType =
     case eventType of
-        CollapsableGroupStart _ ->
+        CollapsableGroupStart _ _ ->
             True
 
         CollapsableGroupEnd _ ->
@@ -9475,7 +9807,7 @@ stepText event =
                 _ ->
                     [ Words (eventLabel event.eventType) ]
 
-        CollapsableGroupStart name ->
+        CollapsableGroupStart name _ ->
             [ Words name ]
 
         CollapsableGroupEnd name ->
@@ -9613,7 +9945,7 @@ stepIcon event =
         SetLatency _ _ ->
             Icon.Signal
 
-        CollapsableGroupStart _ ->
+        CollapsableGroupStart _ _ ->
             Icon.ChevronDown
 
         CollapsableGroupEnd _ ->
@@ -9781,8 +10113,8 @@ stepRows stepIndex testView_ =
                                 Just timeline
                         , rows =
                             (case event.eventType of
-                                CollapsableGroupStart name ->
-                                    groupRowView (index == selected) depth index name testView_
+                                CollapsableGroupStart _ _ ->
+                                    groupRowView (index == selected) depth index event testView_
 
                                 _ ->
                                     Html.Lazy.lazy7
@@ -9882,9 +10214,20 @@ stepRowView isSelected depth number who index moreChecks event =
         ]
 
 
-groupRowView : Bool -> Int -> Int -> String -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
-groupRowView isSelected depth index name testView_ =
+groupRowView : Bool -> Int -> Int -> Event toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+groupRowView isSelected depth index event testView_ =
     let
+        ( name, why ) =
+            case event.eventType of
+                CollapsableGroupStart title (Just explanation) ->
+                    ( title, Just explanation.why )
+
+                CollapsableGroupStart title Nothing ->
+                    ( title, Nothing )
+
+                _ ->
+                    ( "", Nothing )
+
         isCollapsed : Bool
         isCollapsed =
             SeqSet.member index testView_.collapsedGroups
@@ -9895,7 +10238,7 @@ groupRowView isSelected depth index name testView_ =
                     ( Array.get range.endIndex testView_.precomputed.stepNumbers |> Maybe.withDefault 0
                     , Array.slice range.startIndex range.endIndex testView_.steps
                         |> Array.toList
-                        |> List.any (\event -> not (List.isEmpty event.testErrors))
+                        |> List.any (\step -> not (List.isEmpty step.testErrors))
                     )
 
                 [] ->
@@ -9910,7 +10253,15 @@ groupRowView isSelected depth index name testView_ =
         [ Html.button
             (Html.Attributes.classList [ ( "e2e-step", True ), ( "e2e-group", True ), ( "e2e-failed", hasErrors && isCollapsed ) ]
                 :: Html.Attributes.attribute "aria-expanded" (boolToString (not isCollapsed))
-                :: Html.Events.onClick (PressedToggleGroup index)
+                :: Html.Attributes.title (Maybe.withDefault name why)
+                :: Html.Events.onClick
+                    (if why /= Nothing && not isSelected then
+                        -- It's a chapter, so go there first
+                        PressedStep index
+
+                     else
+                        PressedToggleGroup index
+                    )
                 :: rowAttributes isSelected depth index
             )
             [ Html.span [] []
@@ -10123,7 +10474,7 @@ eventToArrows timelines collapsedRanges2 adjustedColumnIndex event rowIndex =
         SetLatency _ _ ->
             []
 
-        CollapsableGroupStart _ ->
+        CollapsableGroupStart _ _ ->
             []
 
         CollapsableGroupEnd _ ->
@@ -10690,7 +11041,7 @@ eventIcon timelines testView2 event collapsedRanges2 adjustedColumIndex columnIn
             rowIndex * timelineRowHeight + 1 + timelineViewYOffset
     in
     (case event.eventType of
-        CollapsableGroupStart _ ->
+        CollapsableGroupStart _ _ ->
             let
                 isCollapsed : Bool
                 isCollapsed =
@@ -10799,7 +11150,7 @@ countCollapsedEvents collapsedRanges2 existingTimelines adjustedColumIndex range
     List.foldl
         (\event timelines ->
             case event.eventType of
-                CollapsableGroupStart _ ->
+                CollapsableGroupStart _ _ ->
                     timelines
 
                 CollapsableGroupEnd _ ->
@@ -11427,7 +11778,7 @@ clientsView ( width, height ) shownStep activeTimeline testView_ =
 
         layout : { scale : Float, positions : List { x : Float, y : Float } }
         layout =
-            clientsLayout ( width, height ) clients
+            clientsLayout ( width, height - roomForCaptions ( width, height ) testView_.precomputed.notes ) clients
     in
     if List.isEmpty clients then
         Html.div
@@ -11478,7 +11829,187 @@ clientsView ( width, height ) shownStep activeTimeline testView_ =
                 )
                 clients
                 layout.positions
+                ++ [ ( "note", noteView ( toFloat width, toFloat height ) layout.scale (List.map2 Tuple.pair clients layout.positions) testView_ ) ]
             )
+
+
+{-| The screens don't get smaller when a caption shows up, so leave room for the longest one from the start.
+-}
+roomForCaptions : ( Int, Int ) -> List Note -> Int
+roomForCaptions ( width, height ) notes =
+    List.filter (\note -> note.at == Caption) notes
+        |> List.map (\note -> ceiling (captionSize (toFloat width) note).height + 12)
+        |> List.maximum
+        |> Maybe.withDefault 0
+        |> min (height * 2 // 5)
+
+
+captionSize : Float -> Note -> { width : Float, height : Float }
+captionSize stageWidth note =
+    Effect.Note.size (min Effect.Note.captionWidth (stageWidth - 24)) note
+
+
+{-| What the current steps are for, next to the element that it's about or underneath the screens.
+-}
+noteView :
+    ( Float, Float )
+    -> Float
+    -> List ( { a | clientId : ClientId, connected : Bool, width : Int, height : Int }, { x : Float, y : Float } )
+    -> TestView toBackend frontendMsg frontendModel toFrontend backendMsg backendModel
+    -> Html (Msg toBackend frontendMsg frontendModel toFrontend backendMsg backendModel)
+noteView ( stageWidth, stageHeight ) scale clients testView_ =
+    let
+        screens : List ( ClientId, Rect )
+        screens =
+            List.map
+                (\( client, { x, y } ) ->
+                    ( client.clientId
+                    , { x = x, y = y + clientLabelHeight, width = toFloat client.width * scale, height = toFloat client.height * scale }
+                    )
+                )
+                clients
+
+        onStage : ClientId -> Rect -> Maybe Rect
+        onStage clientId rect =
+            List.filter (\( clientId2, _ ) -> clientId == clientId2) screens
+                |> List.head
+                |> Maybe.map
+                    (\( _, screen ) ->
+                        { x = screen.x + rect.x * scale
+                        , y = screen.y + rect.y * scale
+                        , width = rect.width * scale
+                        , height = rect.height * scale
+                        }
+                    )
+
+        asCaption : Note -> List (Html msg)
+        asCaption note =
+            let
+                { width, height } =
+                    captionSize stageWidth note
+
+                below : Float
+                below =
+                    List.map (\( _, screen ) -> screen.y + screen.height) screens |> List.maximum |> Maybe.withDefault 0
+            in
+            [ bubbleView note { x = (stageWidth - width) / 2, y = min (below + 14) (stageHeight - height - 8), width = width, height = height } ]
+
+        content : Note -> List (Html msg)
+        content note =
+            case note.at of
+                Caption ->
+                    asCaption note
+
+                Beside clientId _ ->
+                    case noteSeenNow note testView_ of
+                        Just seen ->
+                            case Maybe.andThen (onStage clientId) seen.first of
+                                Just target ->
+                                    let
+                                        bubble : Rect
+                                        bubble =
+                                            Effect.Note.place
+                                                { stage = { width = stageWidth, height = stageHeight }
+                                                , bubble = Effect.Note.size (min 350 (stageWidth - 20)) note
+                                                , target = target
+                                                , avoid = List.filterMap (\( clientId2, rect ) -> onStage clientId2 rect) seen.avoid
+                                                , screens = List.map Tuple.second screens
+                                                }
+                                    in
+                                    [ bubbleView note bubble
+                                    , Maybe.andThen (onStage clientId) seen.latest
+                                        |> Maybe.andThen (Effect.Note.arrow bubble)
+                                        |> Maybe.map arrowView
+                                        |> Maybe.withDefault (Html.text "")
+                                    ]
+
+                                Nothing ->
+                                    asCaption note
+
+                        Nothing ->
+                            if List.any (\( client, _ ) -> client.clientId == clientId && client.connected) clients then
+                                -- We're about to know where it goes
+                                []
+
+                            else
+                                asCaption note
+    in
+    Html.Keyed.node
+        "div"
+        [ class "e2e-notes", Html.Attributes.attribute "role" "status" ]
+        (case currentNote testView_ of
+            Just note ->
+                [ ( String.fromInt testView_.index ++ " " ++ String.fromInt note.startIndex
+                  , Html.div [] (content note)
+                  )
+                ]
+
+            Nothing ->
+                []
+        )
+
+
+bubbleView : Note -> Rect -> Html msg
+bubbleView note { x, y, width, height } =
+    Html.div
+        [ class "e2e-note"
+        , Html.Attributes.style "transform" ("translate(" ++ String.fromFloat (toFloat (round x)) ++ "px, " ++ String.fromFloat (toFloat (round y)) ++ "px)")
+        , Html.Attributes.style "width" (String.fromFloat width ++ "px")
+        , Html.Attributes.style "min-height" (String.fromFloat height ++ "px")
+        ]
+        [ Html.strong [] [ Html.text note.title ]
+        , if note.why == "" then
+            Html.text ""
+
+          else
+            Html.p [] [ Html.text note.why ]
+        ]
+
+
+{-| Slightly bent, like someone drew it.
+-}
+arrowView : { fromX : Float, fromY : Float, toX : Float, toY : Float } -> Html msg
+arrowView { fromX, fromY, toX, toY } =
+    let
+        ( bendX, bendY ) =
+            ( (fromX + toX) / 2 + (toY - fromY) * 0.16, (fromY + toY) / 2 - (toX - fromX) * 0.16 )
+
+        angle : Float
+        angle =
+            atan2 (toY - bendY) (toX - bendX)
+
+        point : Float -> Float -> String
+        point x y =
+            String.fromFloat x ++ " " ++ String.fromFloat y
+
+        barb : Float -> String
+        barb turn =
+            point (toX - 13 * cos (angle + turn)) (toY - 13 * sin (angle + turn))
+
+        path : String -> Html msg
+        path className =
+            Svg.path
+                [ Svg.Attributes.class className
+                , Svg.Attributes.d
+                    ("M"
+                        ++ point fromX fromY
+                        ++ "Q"
+                        ++ point bendX bendY
+                        ++ " "
+                        ++ point toX toY
+                        ++ "M"
+                        ++ barb 0.6
+                        ++ "L"
+                        ++ point toX toY
+                        ++ "L"
+                        ++ barb -0.6
+                    )
+                ]
+                []
+    in
+    Svg.svg
+        [ Svg.Attributes.class "e2e-arrow", Html.Attributes.attribute "aria-hidden" "true" ]
+        [ path "e2e-arrow-edge", path "e2e-arrow-line" ]
 
 
 clientView :
@@ -11841,7 +12372,7 @@ headlessUpdate outputResults (HeadlessMsg result) () =
                                             []
 
                                         firstError :: _ ->
-                                            [ " - " ++ path ++ state.testName ++ ": " ++ testErrorToString firstError ]
+                                            [ " - " ++ path ++ state.testName ++ ": " ++ firstErrorToString firstError state ]
 
                                 EndToEndTestGroup name endToEndTests ->
                                     errors (path ++ name ++ "/") endToEndTests
@@ -11894,7 +12425,7 @@ getTestResultsHelper path tests2 =
                                     Ok ()
 
                                 firstError :: _ ->
-                                    testErrorToString firstError |> Err
+                                    firstErrorToString firstError state |> Err
                       )
                     ]
 

@@ -288,6 +288,33 @@ body { margin: 0; }
     white-space: nowrap;
 }
 .e2e-viewer .e2e-pointer.e2e-is-down .e2e-key { transform: translateY(1px); box-shadow: 0 0 0 1.5px #fff; }
+
+/* Notes that say what the steps are for */
+.e2e-viewer .e2e-notes { position: absolute; inset: 0; pointer-events: none; }
+.e2e-viewer .e2e-note {
+    position: absolute;
+    top: 0;
+    left: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    box-sizing: border-box;
+    padding: 12px 16px;
+    border-radius: 14px;
+    background: #fff;
+    box-shadow: 0 0 0 1px rgb(13 17 25 / 0.14), 0 6px 20px rgb(0 0 0 / 0.4);
+    color: #3b4659;
+    font-size: 15px;
+    line-height: 21px;
+    text-align: left;
+    animation: e2e-appear 220ms ease-out;
+    transition: transform 280ms cubic-bezier(0.35, 0, 0.15, 1);
+}
+.e2e-viewer .e2e-note strong { color: #12151c; font-weight: 650; }
+.e2e-viewer .e2e-note p { margin: 0; }
+.e2e-viewer .e2e-arrow { position: absolute; top: 0; left: 0; width: 100%; height: 100%; overflow: visible; fill: none; stroke-linecap: round; stroke-linejoin: round; animation: e2e-appear 220ms ease-out; }
+.e2e-viewer .e2e-arrow-edge { stroke: #12151c; stroke-width: 7; }
+.e2e-viewer .e2e-arrow-line { stroke: #fff; stroke-width: 3.5; }
 @keyframes e2e-appear { from { opacity: 0; } }
 @keyframes e2e-ripple { from { opacity: 1; transform: scale(0.2); } 60% { opacity: 0.7; } to { opacity: 0; transform: scale(1); } }
 @keyframes e2e-ripple-still { from, 60% { opacity: 1; } to { opacity: 0; } }

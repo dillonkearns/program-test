@@ -18,6 +18,8 @@ type Target
     | -- The button that submits this form
       SubmitButton String
     | LinkTo String
+    | -- Only see where it is, without scrolling to it
+      Unmoved String
 
 
 {-| Change the fragment of the URL of an iframe, which is the step that it shows, without adding to the browser history.
@@ -40,6 +42,9 @@ locate { iframeId, stepIndex } target =
 
         LinkTo href ->
             Elm.Kernel.ViewerFrame.locate iframeId stepIndex "link" href Rect
+
+        Unmoved id ->
+            Elm.Kernel.ViewerFrame.locate iframeId stepIndex "still" id Rect
 
 
 {-| Put text in a field letter by letter. It's only for show: the app in the iframe doesn't know about it, and shows the real thing in the next step.
